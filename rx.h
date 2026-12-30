@@ -233,47 +233,53 @@ static inline __attribute__((always_inline)) int16_t mul8(int16_t x, uint8_t m) 
 #define _CORDIC(k, a)  { int16_t t = i; if(q >= 0){ i += _SHR(q, k); q -= _SHR(t, k); ph += a; } else { i -= _SHR(q, k); q += _SHR(t, k); ph -= a; } }
 static int16_t rx_level;
 volatile uint8_t fm_treble = 3;    // FM RX treble: 0 = dark .. 4 = flat response 150..3000Hz
-volatile int16_t fm_off = 0;       // measured carrier position; unit 0.477Hz
+volatile int16_t fm_off = 0;       // measured carrier position; unit 0.477Hz, negative when above the LO
 volatile uint16_t fm_level = 0;    // average carrier magnitude (unattenuated by att2); about 13400 when the ADC just clips
 volatile uint8_t fm_mute = 0;      // mutes the audio for this number of blocks (4ms)
-static uint8_t fm_gate = 0;        // audio gain 16 (no carrier) .. 255 (carrier)
+static uint8_t fm_gate = 0;        // audio gain 48 (no carrier) .. 255 (carrier)
 static uint16_t fm_mean;           // average magnitude of previous block
 static __uint24 fm_summ, fm_sumd;  // sum of magnitude, sum of deviation from average magnitude
 static uint8_t fm_cnt;
+static __int24 fm_sumi, fm_sumq;   // sum of i, q
+static int16_t fm_di, fm_dq;       // DC offset of the ADC after the equaliser, times 4
+volatile uint8_t fm_nr = 1;        // noise suppression without carrier: 0 = off, 1 = on
+volatile uint8_t fm_open = 0;      // carrier detected
 
 // Noise suppression for FM: a carrier has a constant magnitude, noise has not (average deviation about 40%).
 // So without carrier the discriminator noise is attenuated, independent of the signal strength.
 void __attribute__((noinline)) fm_block()  // called every 32 samples (4ms), magnitude is taken from half of these
 {
-  static int32_t dev; static uint8_t open;
+  static int32_t dev;
+  static int32_t di, dq;  // low-pass, 0.25s time constant; unit 1/1024. The equaliser has a gain of 17 for DC
+  di += fm_sumi - (di >> 6); fm_sumi = 0; fm_di = (int16_t)(di >> 4) + (int16_t)(di >> 8);
+  dq += fm_sumq - (dq >> 6); fm_sumq = 0; fm_dq = (int16_t)(dq >> 4) + (int16_t)(dq >> 8);
   uint16_t mean = fm_summ >> 4;
   dev += ((int32_t)fm_sumd - dev) >> 3;
   fm_summ = 0; fm_sumd = 0; fm_cnt = 16;
-  if((dev < (int32_t)mean * 5) || (mean > (6000 >> att2))) open = 1;  // deviation < 31% (5/16), or (almost) clipping signal
-  else if(dev > (int32_t)mean * 6) open = 0;                       // deviation > 37% (6/16)
+  if((dev * 2 < (int32_t)mean * 11) || (mean > (6000 >> att2))) fm_open = 1;  // deviation < 34% (11/32), or (almost) clipping signal
+  else if(dev * 4 > (int32_t)mean * 25) fm_open = 0;                    // deviation > 39% (25/64)
   fm_mean = mean;
   fm_level = (mean >= (0xffffU >> att2)) ? 0xffff : mean << att2;
   if(fm_mute){ fm_mute--; fm_gate = 0; }
-  else if(open) fm_gate = (fm_gate > 191) ? 255 : fm_gate + 64;
-  else fm_gate = (fm_gate > 48) ? fm_gate - 32 : 24;
+  else if(fm_open || !fm_nr) fm_gate = (fm_gate > 191) ? 255 : fm_gate + 64;
+  else fm_gate = (fm_gate > 80) ? fm_gate - 32 : 48;  // -14dB: a very weak station stays audible
 }
 inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additional bit of resolution
 {
   rx_level = (abs(i) + abs(q)) >> ((mode == AM) ? 1 : 0);  // carrier level for S-meter/squelch; average is 1.27 * magnitude, as for SSB
   static uint8_t odd;
   if(mode == FM){
-    static int32_t di, dq;  // remove DC offset of the ADC (few LSB): otherwise amplified by the equaliser below, and audible as a 500Hz tone (beat with the carrier)
-    i -= (int16_t)(di >> 8);
-    q -= (int16_t)(dq >> 8);
-    odd = ~odd;             // half of the samples is sufficient, saves CPU time
-    if(fm_mute){ di += (int32_t)i << 4; dq += (int32_t)q << 4; }  // settle fast when attenuator is switched
-    else if(odd) di += i; else dq += q;
+    odd = ~odd;             // for the measurements half of the samples is sufficient, saves CPU time
 #ifdef RX_AC_EQ
-    static int16_t si, sq;  // leaky integrators: y = x + 2*pi*318/7812 * sum(x), moves the 318Hz high-pass corner to 39Hz
+    if(odd){ fm_sumi += i; fm_sumq += q; }
+    static int16_t si, sq;  // leaky integrators: y = x + 2*pi*318/7812 * sum(x), moves the 318Hz high-pass corner to 20Hz
     // clipped strong signals close to the LO charge the integrators beyond 16 bits, so saturate (a wrap-around gives loud noise)
-    si += i - _SHR(si + 16, 5); si = min(max(si, -24000), 24000); i += (si + 2) >> 2;
-    sq += q - _SHR(sq + 16, 5); sq = min(max(sq, -24000), 24000); q += (sq + 2) >> 2;
+    si += i - _SHR(si + 32, 6); si = min(max(si, -24000), 24000); i += (si - fm_di) >> 2;
+    sq += q - _SHR(sq + 32, 6); sq = min(max(sq, -24000), 24000); q += (sq - fm_dq) >> 2;
 #endif
+    static int16_t i1, q1;  // compensates the 1.9kHz low-pass of the op-amps (82k, 1nF)
+    int16_t t = i - i1; i1 = i; i += mul8(t, 69);
+    t = q - q1; q1 = q; q += mul8(t, 69);
   }
   uint16_t ph = 0;  // 65536 = 360 degrees
   uint8_t weak = 0;
@@ -290,13 +296,13 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
     ac = i;     // = 1.64 * magnitude
     ac -= (int16_t)(dc >> 5); dc += ac;  // remove carrier (39Hz high-pass)
   } else {
-    _CORDIC(4, 651); _CORDIC(5, 326);
+    _CORDIC(4, 651); _CORDIC(5, 326); _CORDIC(6, 163);
     static uint16_t ph1;
-    ac = (int16_t)(ph - ph1) >> 2;  // frequency = phase difference
-    ph1 = ph;
     static int32_t fdc;
     int16_t o = fdc >> 8;
-    ac -= o; fdc += ac;  // remove IF and tuning offset (5Hz high-pass)
+    ac = (int16_t)(ph - ph1 - (o << 2)) >> 2;  // frequency = phase difference, minus IF and tuning offset (first, so that the range is +/-3.9kHz around the carrier)
+    ph1 = ph;
+    fdc += ac;  // 5Hz high-pass
     if(odd){
       uint16_t m = i; if(weak) m >>= 3;  // = 1.64 * magnitude
       fm_summ += m;

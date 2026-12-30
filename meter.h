@@ -172,7 +172,7 @@ int16_t smeter(int16_t ref = 0)
 #ifdef S_CUSTOM
     if(smode == 6){ // s_custom (currently AGC value)
 #ifdef FM_OFFSET_METER
-      if(mode == FM){ noInterrupts(); int16_t off = fm_off; interrupts(); lcd.setCursor(11, 0); lcd.print(off / 2); lcd.print(F("   ")); lcd.setCursor(15, 0); lcd.print(auto_att); } else  // carrier position in Hz
+      if(mode == FM){ noInterrupts(); int16_t off = fm_off; interrupts(); lcd.setCursor(11, 0); lcd.print(-off / 2); lcd.print(F("   ")); lcd.setCursor(15, 0); lcd.print(auto_att); } else  // carrier position in Hz
 #endif
       { lcd.setCursor(12, 0); lcd.print((int16_t)centiGain); lcd.print(F("  ")); }
     }
@@ -245,13 +245,13 @@ void readSWR()
       lcd.setCursor(0,0);
       switch(swrmeter) {
         case 1:
-          lcd.print(F(" ")); lcd.print(floor(100*p_FWD)/100); lcd.print(F("W  SWR:")); lcd.print(floor(100*VSWR)/100);
+          lcd.print(F(" ")); lcd.print(p_FWD); lcd.print(F("W  SWR:")); lcd.print(VSWR);
           break;
         case 2:
-          lcd.print(F(" F:")); lcd.print(floor(100*p_FWD)/100); lcd.print(F("W R:")); lcd.print(floor(100*p_REV)/100); lcd.print(F("W"));
+          lcd.print(F(" F:")); lcd.print(p_FWD); lcd.print(F("W R:")); lcd.print(p_REV); lcd.print(F("W"));
           break;
         case 3:
-          lcd.print(F(" F:")); lcd.print(floor(100*v_FWD)/100); lcd.print(F("V R:")); lcd.print(floor(100*v_REF)/100); lcd.print(F("V"));
+          lcd.print(F(" F:")); lcd.print(v_FWD); lcd.print(F("V R:")); lcd.print(v_REF); lcd.print(F("V"));
           break;
       }
     FWD = p_FWD;

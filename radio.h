@@ -2,6 +2,7 @@
 #pragma once
 
 // LO shift during RX with respect to dial frequency: RIT and low-IF for AM/FM
+int16_t fm_afc = 0;  // correction of the LO in Hz (FM)
 inline int16_t rx_shift()
 {
   int16_t df = 0;
@@ -10,7 +11,7 @@ inline int16_t rx_shift()
 #endif
 #ifdef RX_LOW_IF
   if(mode == AM) df -= RX_IF_AM;
-  if(mode == FM) df -= RX_IF_FM;
+  if(mode == FM) df += fm_afc - RX_IF_FM;
 #endif
   return df;
 }
@@ -58,6 +59,7 @@ void set_att()
 }
 
 #ifdef FM_AUTO_ATT
+volatile uint8_t fm_autoatt = 1;  // 0 = off, 1 = on
 uint8_t auto_att_step(uint8_t a, uint16_t level, uint16_t t)  // returns new attenuator state; t = time in ms
 {
   static uint16_t t0;
@@ -70,7 +72,7 @@ void auto_att_poll()
 {
   if(tx) return;
   uint8_t a = 0;
-  if(mode == FM){
+  if((mode == FM) && fm_autoatt){
     if(fm_mute) return;  // previous change is settling
     noInterrupts(); uint16_t level = fm_level; interrupts();
     a = auto_att_step(auto_att, level, millis());
@@ -78,6 +80,22 @@ void auto_att_poll()
   if(a != auto_att){ auto_att = a; fm_mute = 10; set_att(); }  // audio is muted for 40ms, so that switching is not audible
 }
 #endif //FM_AUTO_ATT
+
+#ifdef FM_AFC
+void afc_poll()  // FM: moves the LO when a station is off frequency, distortion is lowest with the carrier close to RX_IF_FM
+{
+  static uint16_t t0;
+  if(tx || rit || (mode != FM)) return;
+  if(!fm_open || fm_mute){ t0 = millis(); return; }
+  if((uint16_t)((uint16_t)millis() - t0) < 300) return;  // carrier present for 0.3s
+  t0 = millis();
+  noInterrupts(); int16_t err = fm_off; interrupts();
+  err = -(err >> 1) - RX_IF_FM;
+  if(abs(err) < 80) return;
+  fm_afc = min(max(fm_afc + err / 2, -1200), 1200);
+  si5351.freq_calc_fast(rx_shift()); si5351.SendPLLRegisterBulk();
+}
+#endif //FM_AFC
 
 int16_t _centiGain = 0;
 

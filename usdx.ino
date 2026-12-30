@@ -170,6 +170,7 @@ uint8_t band_of(uint8_t f)  // band number of a frequency in MHz
 void update_frequency()  // after a change of frequency, band, mode or display: updates display, low-pass filter and SI5351
 {
   change = false;
+  fm_afc = 0;
   if(prev_bandval != bandval){ freq = band[bandval]; prev_bandval = bandval; }
   vfo[vfosel%2] = freq;
   save_event_time = millis() + 1000;  // schedule time to save freq (no save while tuning, hence no EEPROM wear out)
@@ -213,6 +214,9 @@ void loop()
 {
 #ifdef FM_AUTO_ATT
   auto_att_poll();
+#endif
+#ifdef FM_AFC
+  afc_poll();
 #endif
 #ifdef VOX_ENABLE
   vox_poll();
