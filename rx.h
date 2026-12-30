@@ -232,37 +232,40 @@ static inline __attribute__((always_inline)) int16_t mul8(int16_t x, uint8_t m) 
 #define _SHR(x, k)  (((k) > 2) ? mul8(x, 256 >> (k)) : (x) >> (k))
 #define _CORDIC(k, a)  { int16_t t = i; if(q >= 0){ i += _SHR(q, k); q -= _SHR(t, k); ph += a; } else { i -= _SHR(q, k); q += _SHR(t, k); ph -= a; } }
 static int16_t rx_level;
-volatile uint8_t fm_treble = 3;    // FM RX treble: 0 = dark .. 4 = flat response 150..3000Hz
+volatile uint8_t fm_treble = 3;    // FM RX treble: 0 = dark .. 4 = flat after the detector, 5..7 = lifted to compensate the output filter
 volatile int16_t fm_off = 0;       // measured carrier position; unit 0.477Hz, negative when above the LO
 volatile uint16_t fm_level = 0;    // average carrier magnitude (unattenuated by att2); about 13400 when the ADC just clips
 volatile uint8_t fm_mute = 0;      // mutes the audio for this number of blocks (4ms)
-static uint8_t fm_gate = 0;        // audio gain 48 (no carrier) .. 255 (carrier)
+static uint8_t fm_gain_rx = 255;   // audio gain of the limiter
+static uint16_t fm_peak;           // peak value of the audio
 static uint16_t fm_mean;           // average magnitude of previous block
 static __uint24 fm_summ, fm_sumd;  // sum of magnitude, sum of deviation from average magnitude
 static uint8_t fm_cnt;
 static __int24 fm_sumi, fm_sumq;   // sum of i, q
 static int16_t fm_di, fm_dq;       // DC offset of the ADC after the equaliser, times 4
-volatile uint8_t fm_nr = 1;        // noise suppression without carrier: 0 = off, 1 = on
-volatile uint8_t fm_open = 0;      // carrier detected
+volatile uint8_t fm_open = 0;      // carrier detected (for AFC)
 
-// Noise suppression for FM: a carrier has a constant magnitude, noise has not (average deviation about 40%).
-// So without carrier the discriminator noise is attenuated, independent of the signal strength.
+// Carrier detector: a carrier has a constant magnitude, noise has not (average deviation about 40%).
 void __attribute__((noinline)) fm_block()  // called every 32 samples (4ms), magnitude is taken from half of these
 {
-  static int32_t dev;
+  static int32_t dev; static uint8_t hold;
   static int32_t di, dq;  // low-pass, 0.25s time constant; unit 1/1024. The equaliser has a gain of 17 for DC
   di += fm_sumi - (di >> 6); fm_sumi = 0; fm_di = (int16_t)(di >> 4) + (int16_t)(di >> 8);
   dq += fm_sumq - (dq >> 6); fm_sumq = 0; fm_dq = (int16_t)(dq >> 4) + (int16_t)(dq >> 8);
   uint16_t mean = fm_summ >> 4;
   dev += ((int32_t)fm_sumd - dev) >> 3;
   fm_summ = 0; fm_sumd = 0; fm_cnt = 16;
-  if((dev * 2 < (int32_t)mean * 11) || (mean > (6000 >> att2))) fm_open = 1;  // deviation < 34% (11/32), or (almost) clipping signal
-  else if(dev * 4 > (int32_t)mean * 25) fm_open = 0;                    // deviation > 39% (25/64)
+  fm_open = (dev * 2 < (int32_t)mean * 11) || (mean > (6000 >> att2));  // deviation < 34% (11/32), or (almost) clipping signal
   fm_mean = mean;
   fm_level = (mean >= (0xffffU >> att2)) ? 0xffff : mean << att2;
-  if(fm_mute){ fm_mute--; fm_gate = 0; }
-  else if(fm_open || !fm_nr) fm_gate = (fm_gate > 191) ? 255 : fm_gate + 64;
-  else fm_gate = (fm_gate > 80) ? fm_gate - 32 : 48;  // -14dB: a very weak station stays audible
+
+  // Audio limiter: strong modulation or a high volume would clip in the PWM output
+  uint16_t lim = (volume > 10) ? 1000 >> (volume - 10) : 1000;
+  uint8_t g = 255;
+  if(fm_peak > lim) g = min((lim * 32) / (fm_peak >> 3), 255);
+  if(g < fm_gain_rx) fm_gain_rx = g; else if((fm_gain_rx < 255) && !(++hold & 7)) fm_gain_rx++;  // reduces immediately, recovers slowly (0.1 in 0.8s), otherwise the level is pumping
+  fm_peak = 0;
+  if(fm_mute) fm_mute--;
 }
 inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additional bit of resolution
 {
@@ -277,9 +280,12 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
     si += i - _SHR(si + 32, 6); si = min(max(si, -24000), 24000); i += (si - fm_di) >> 2;
     sq += q - _SHR(sq + 32, 6); sq = min(max(sq, -24000), 24000); q += (sq - fm_dq) >> 2;
 #endif
-    static int16_t i1, q1;  // compensates the 1.9kHz low-pass of the op-amps (82k, 1nF)
-    int16_t t = i - i1; i1 = i; i += mul8(t, 69);
-    t = q - q1; q1 = q; q += mul8(t, 69);
+    // compensates the loss at 1.5..3.5kHz in the op-amps (82k, 1nF: 1.9kHz low-pass) and in the decimation filter: +4dB at 2kHz, +6dB at 3kHz
+    if(!filt){  // only with filter 'Full', costs 1dB on weak signals
+      static int16_t i1, q1, di1, dq1;
+      int16_t d = i - i1; i1 = i; i += (d >> 1) - mul8(di1, 36); di1 = d;
+      d = q - q1; q1 = q; q += (d >> 1) - mul8(dq1, 36); dq1 = d;
+    }
   }
   uint16_t ph = 0;  // 65536 = 360 degrees
   uint8_t weak = 0;
@@ -324,7 +330,9 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
       l2 += (ac - l2) >> ((filt > 2) ? 2 : 1);
       ac = l2;
     }
-    ac = mul8(mul8(ac, (FM_DEEMPH > 1) ? 32 : 16), fm_gate);
+    ac = mul8(ac, (FM_DEEMPH > 1) ? 32 : 16);
+    uint16_t p = abs(ac); if(p > fm_peak) fm_peak = p;
+    ac = (fm_mute) ? 0 : mul8(ac, fm_gain_rx);
   }
   return ac;
 }
