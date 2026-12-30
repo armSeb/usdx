@@ -160,6 +160,7 @@ static uint32_t stimer;
 #if !(defined(ARDUINO_ARCH_AVR))
    #error "Unsupported architecture, select Arduino IDE > Tools > Board > Arduino AVR Boards > Arduino Uno."
 #endif
+static const uint32_t f_core = F_CPU;  // clock that the Arduino core was built for: 20MHz with platformio.ini or a 20MHz board profile, 16MHz with the standard Uno profile
 #undef F_CPU
 #define F_CPU 20007000  // Actual crystal frequency of 20MHz XTAL1, note that this declaration is just informative and does not correct the timing in Arduino functions like delay(); hence a 1.25 factor needs to be added for correction.
 #ifndef F_MCU

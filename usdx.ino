@@ -143,7 +143,7 @@ void setup()
 #else
   #define BAUD   38400            //38400 //115200 //4800 //Baudrate used for serial communications (CAT, TESTBENCH)
 #endif
-  Serial.begin(16000000ULL * BAUD / F_MCU); // corrected for F_CPU=20M
+  Serial.begin((uint64_t)f_core * BAUD / F_MCU); // corrected when the Arduino core was built for another clock
   Command_IF();
 #if !defined(OLED) && defined(TESTBENCH)
    smode = 0;  // In case of LCD, turn of smeter
