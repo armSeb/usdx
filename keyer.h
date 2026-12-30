@@ -36,11 +36,7 @@ void update_PaddleLatch() // Latch dit and/or dah press, called by keyer routine
 
 void loadWPM (int wpm) // Calculate new time constants based on wpm value
 {
-#if(F_MCU != 20000000)
-  ditTime = (1200ULL * F_MCU/16000000)/wpm;   //ditTime = 1200/wpm;  compensated for F_CPU clock (running in a 16MHz Arduino environment)
-#else
-  ditTime = (1200 * 5/4)/wpm;   //ditTime = 1200/wpm;  compensated for 20MHz clock (running in a 16MHz Arduino environment)
-#endif
+  ditTime = (1200ULL * F_MCU / f_core) / wpm;   // ditTime = 1200/wpm; corrected when the Arduino core was built for another clock
 }
 static uint8_t practice = false;  // Practice mode
 

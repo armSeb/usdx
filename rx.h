@@ -305,7 +305,12 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
     static uint16_t ph1;
     static int32_t fdc;
     int16_t o = fdc >> 8;
-    ac = (int16_t)(ph - ph1 - (o << 2)) >> 2;  // frequency = phase difference, minus IF and tuning offset (first, so that the range is +/-3.9kHz around the carrier)
+    // Frequency = phase difference, minus IF and tuning offset. A phase difference is only known within +/-180 degrees (+/-3.9kHz), so
+    // the range is centred on half of the previous frequency: this follows peaks of the modulation up to about +/-5kHz.
+    static int16_t ac1;
+    int16_t c = ac1 >> 1;
+    ac = ((int16_t)(ph - ph1 - ((o + c) << 2)) >> 2) + c;
+    ac1 = ac;
     ph1 = ph;
     fdc += ac;  // 5Hz high-pass
     if(odd){
@@ -509,14 +514,17 @@ static int16_t i_s0za1, i_s0zb0, i_s0zb1, i_s1za1, i_s1zb0, i_s1zb1;
 static int16_t q_s0za1, q_s0zb0, q_s0zb1, q_s1za1, q_s1zb0, q_s1zb1, q_ac2;
 
 #define M_SR  1  // CIC N=3
-void sdr_rx_00(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_01;  int16_t i_s1za0 = (ac + (i_s0za1 + i_s0zb0) * 3 + i_s0zb1) >> M_SR; i_s0za1 = ac; int16_t ac2 = (i_s1za0 + (i_s1za1 + i_s1zb0) * 3 + i_s1zb1); i_s1za1 = i_s1za0; process(ac2, q_ac2); }
+// FM with filter 'Full': shorter second decimation filter, passes +/-5kHz. What aliases does not matter here: FM is a single
+// carrier, so the phase of each sample is still correct. The price: 1dB more noise and less rejection of the adjacent channel.
+#define FM_WIDE  ((mode == FM) && !filt)
+void sdr_rx_00(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_01;  int16_t i_s1za0 = (ac + (i_s0za1 + i_s0zb0) * 3 + i_s0zb1) >> M_SR; i_s0za1 = ac; int16_t ac2 = (i_s1za1 + i_s1zb0); if(FM_WIDE) ac2 <<= 2; else ac2 = i_s1za0 + ac2 * 3 + i_s1zb1; i_s1za1 = i_s1za0; process(ac2, q_ac2); }
 void sdr_rx_02(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_03;  i_s0zb1 = i_s0zb0; i_s0zb0 = ac; }
 void sdr_rx_04(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_05;  i_s1zb1 = i_s1zb0; i_s1zb0 = (ac + (i_s0za1 + i_s0zb0) * 3 + i_s0zb1) >> M_SR; i_s0za1 = ac; }
 void sdr_rx_06(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_07;  i_s0zb1 = i_s0zb0; i_s0zb0 = ac; }
 void sdr_rx_01(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_02;  q_s0zb1 = q_s0zb0; q_s0zb0 = ac; }
 void sdr_rx_03(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_04;  q_s1zb1 = q_s1zb0; q_s1zb0 = (ac + (q_s0za1 + q_s0zb0) * 3 + q_s0zb1) >> M_SR; q_s0za1 = ac; }
 void sdr_rx_05(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_06;  q_s0zb1 = q_s0zb0; q_s0zb0 = ac; }
-void sdr_rx_07(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_00;  int16_t q_s1za0 = (ac + (q_s0za1 + q_s0zb0) * 3 + q_s0zb1) >> M_SR; q_s0za1 = ac; q_ac2 = (q_s1za0 + (q_s1za1 + q_s1zb0) * 3 + q_s1zb1); q_s1za1 = q_s1za0; }
+void sdr_rx_07(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_00;  int16_t q_s1za0 = (ac + (q_s0za1 + q_s0zb0) * 3 + q_s0zb1) >> M_SR; q_s0za1 = ac; int16_t ac2 = (q_s1za1 + q_s1zb0); q_ac2 = (FM_WIDE) ? ac2 << 2 : q_s1za0 + ac2 * 3 + q_s1zb1; q_s1za1 = q_s1za0; }
 static int16_t ozi1, ozi2;
 
 inline int16_t sdr_rx_common_q(){
