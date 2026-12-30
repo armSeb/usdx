@@ -54,6 +54,11 @@
 //#define NTX            11  // Enables LOW  on TX, used as PTT out to enable external PAs (a value of 11 means PB3 is used)
 #define PTX            11  // Enables HIGH on TX, used as PTT out to enable external PAs (a value of 11 means PB3 is used)
 //#define CLOCK          1   // Enables clock
+#define RX_LOW_IF        1   // AM/FM RX: tune LO below the carrier, so that the carrier is not removed by the AC-coupling in front of the ADC
+#define RX_IF_AM       800   // AM carrier position in Hz (LO = freq - RX_IF_AM)
+#define RX_IF_FM       500   // FM carrier position in Hz (LO = freq - RX_IF_FM)
+#define RX_AC_EQ         1   // FM RX: compensates the high-pass of the ADC coupling (0.1uF into 10k||10k = 318Hz); disable when your hardware is DC-coupled
+#define SSB_FLAT_FILT    1   // Flat (0.5dB Chebyshev) SSB filters instead of the original ones that emphasize 1.5..2.5kHz
 #define CW_INTERMEDIATE  1   // CW decoder shows intermediate characters (only available for LCD and F_MCU at 20M), sequences like:  EIS[HV] EIUF EAW[JP] EARL TMO TMG[ZQ] TND[BX] TNK[YC], may be good to learn CW; a full list of possible sequences:  EISH5 EISV3 EIUF EIUU2 EAWJ1 EAWP EARL TMOO0 TMOO9 TMOO8 TMGZ7 TMGQ TNDB6 TNDX TNKY TNKC
 //#define F_XTAL  20000000   // Enable this for uSDXDuO, 20MHz SI5351 crystal
 //#define TX_CLK0_CLK1   1   // Enable this for uSDXDuO, i.e. when PA is driven by CLK0, CLK1 (not CLK2); NTX pin may be used for enabling the TX path (this is like RX pin, except that RX may also be used as attenuator)
@@ -2517,9 +2522,10 @@ inline int16_t process_agc(int16_t in)
   static bool small = true;
   int16_t out;
 
-  if(centiGain >= 128)
-    out = (centiGain >> 5) * in;         // net gain >= 1
-  else
+  if(centiGain >= 128){
+    int32_t l = (int32_t)(centiGain >> 5) * in;         // net gain >= 1
+    out = (l > INT16_MAX) ? INT16_MAX : (l < -INT16_MAX) ? -INT16_MAX : l;  // saturate instead of wrap-around on sudden strong signals
+  } else
     out = (centiGain >> 2) * (in >> 3);  // net gain < 1
   out >>= 2;
 
@@ -2581,7 +2587,7 @@ param_c = avg;
   else inv_gain = 32768;*/
 
   static int16_t ea1;
-  ea1 = EA(ea1, in, 1 << (nr-1) );
+  ea1 += (in - ea1) >> (nr-1);
   //static int16_t ea2;
   //ea2 = EA(ea2, ea1, inv_gain);
 
@@ -2633,6 +2639,18 @@ uint8_t prev_filt[] = { 0 , 4 }; // default filter for modes resp. CW, SSB
   za1=za0
   out=zc0/8
 */
+// signed 16-bit * unsigned 8-bit = 32-bit multiplication in 11 cycles (instead of __mulhisi3 call)
+inline int32_t _mulsu(int16_t x, uint8_t k)
+{
+  int32_t r;
+  asm volatile("mul %A1, %2 \n\t movw %A0, r0 \n\t mulsu %B1, %2 \n\t sbc %D0, %D0 \n\t mov %C0, r1 \n\t clr r1 \n\t add %B0, r0 \n\t adc %C0, r1 \n\t adc %D0, r1"
+               : "=&r" (r) : "a" (x), "a" (k) : "r0");
+  return r;
+}
+#define _BQ(a, b, c)  ((int16_t)((uint16_t)(a) + (uint16_t)(b) + (uint16_t)(c)))  // sum modulo 2^16
+#define _SR6(x)  ((int16_t)((((x) + 32) << 2) >> 8))  // rounded division by 64
+#define _SR5(x)  ((int16_t)((((x) + 16) << 3) >> 8))  // rounded division by 32
+
 inline int16_t filt_var(int16_t za0)  //filters build with www.micromodeler.com
 { 
   static int16_t za1,za2;
@@ -2652,8 +2670,21 @@ inline int16_t filt_var(int16_t za0)  //filters build with www.micromodeler.com
     zz2=zz1;
     zz1=za0;
     //za0=(30*(za0-zz2)+0*zz1)/32;                                 //300-Hz with very steep roll-off down to 0 Hz
-    za0=(30*(za0-zz2)+25*zz1)/32;                                  //300-Hz
+#ifdef SSB_FLAT_FILT
+    za0=_BQ(30*(za0-zz2)+16, 25*za1, 0)>>5;                        //300-Hz high-pass; feedback from previous output (za1). NOTE: with zz1 (=current input) as below, this is a FIR with +10dB treble boost instead
+#else
+    za0=_BQ(30*(za0-zz2)+16, 25*zz1, 0)>>5;                        //300-Hz
+#endif
 
+#ifdef SSB_FLAT_FILT
+    // 4th Order (SR=7812Hz) Chebyshev 0.5dB; 16-bit arithmetic (intermediate wrap-around cancels out, input is limited by slow_dsp)
+    { int16_t sa = za0+2*za1+za2;
+    switch(filt){
+      case 1: zb0=_BQ(9*sa+16, -12*zb1, -6*zb2)>>5; zc0=_BQ(32*(zb0+2*zb1+zb2)+16, -40*zc1, -25*zc2)>>5; break;   // 0-2900Hz
+      case 2: zb0=_BQ(9*sa+32, 11*zb1, -11*zb2)>>6; zc0=_BQ(32*(zb0+2*zb1+zb2)+16, -21*zc1, -23*zc2)>>5; break;   // 0-2400Hz
+      case 3: zb0=_BQ(3*sa+32, 46*zb1, -17*zb2)>>6; zc0=_BQ(32*(zb0+2*zb1+zb2)+16, 5*zc1, -23*zc2)>>5; break;   // 0-1800Hz
+    } }
+#else
     // 4th Order (SR=8kHz) IIR in Direct Form I, 8x8:16
     switch(filt){
       case 1: zb0=(za0+2*za1+za2)/2-(13*zb1+11*zb2)/16; break;   // 0-2900Hz filter, first biquad section
@@ -2670,6 +2701,7 @@ inline int16_t filt_var(int16_t za0)  //filters build with www.micromodeler.com
       case 3: zc0=(zb0+2*zb1+zb2)/4-(0*zc1+4*zc2)/16; break;       //0-1800Hz  elliptic
       //case 3: zc0=(zb0+zb1+zb2)/16-(-22*zc1+47*zc2)/64; break;   //0-1700Hz  elliptic with slope
     }
+#endif //SSB_FLAT_FILT
    /*switch(filt){
       case 1: zb0=za0; break; //0-4000Hz (pass-through)
       case 2: zb0=(10*(za0+2*za1+za2)+16*zb1-17*zb2)/32; break;    //0-2500Hz  elliptic -60dB@3kHz
@@ -2698,10 +2730,10 @@ inline int16_t filt_var(int16_t za0)  //filters build with www.micromodeler.com
 #ifdef FILTER_700HZ
     if(cw_tone == 0){
       switch(filt){
-        case 4: zb0=(za0+2*za1+za2)/2+(41L*zb1-23L*zb2)/32; break;   //500-1000Hz
-        case 5: zb0=5*(za0-2*za1+za2)+(105L*zb1-58L*zb2)/64; break;   //650-840Hz
-        case 6: zb0=3*(za0-2*za1+za2)+(108L*zb1-61L*zb2)/64; break;   //650-750Hz
-        case 7: zb0=(2*za0-3*za1+2*za2)+(111L*zb1-62L*zb2)/64; break; //630-680Hz       
+        case 4: zb0=(za0+2*za1+za2)/2+_SR5(_mulsu(zb1,41)-_mulsu(zb2,23)); break;   //500-1000Hz
+        case 5: zb0=5*(za0-2*za1+za2)+_SR6(_mulsu(zb1,105)-_mulsu(zb2,58)); break;   //650-840Hz
+        case 6: zb0=3*(za0-2*za1+za2)+_SR6(_mulsu(zb1,108)-_mulsu(zb2,61)); break;   //650-750Hz
+        case 7: zb0=(2*za0-3*za1+2*za2)+_SR6(_mulsu(zb1,111)-_mulsu(zb2,62)); break; //630-680Hz       
         //case 4: zb0=(0*za0+1*za1+0*za2)+(28*zb1-14*zb2)/16; break; //600Hz+-250Hz
         //case 5: zb0=(0*za0+1*za1+0*za2)+(28*zb1-15*zb2)/16; break; //600Hz+-100Hz
         //case 6: zb0=(0*za0+1*za1+0*za2)+(27*zb1-15*zb2)/16; break; //600Hz+-50Hz
@@ -2709,7 +2741,7 @@ inline int16_t filt_var(int16_t za0)  //filters build with www.micromodeler.com
       }
     
       switch(filt){
-        case 4: zc0=(zb0-2*zb1+zb2)/4+(105L*zc1-52L*zc2)/64; break;      //500-1000Hz
+        case 4: zc0=((zb0-2*zb1+zb2+2)>>2)+_SR6(_mulsu(zc1,105)-_mulsu(zc2,52)); break;      //500-1000Hz
         case 5: zc0=((zb0+2*zb1+zb2)+97L*zc1-57L*zc2)/64; break;      //650-840Hz
         case 6: zc0=((zb0+zb1+zb2)+104L*zc1-60L*zc2)/64; break;       //650-750Hz
         case 7: zc0=((zb1)+109L*zc1-62L*zc2)/64; break;               //630-680Hz
@@ -2728,10 +2760,10 @@ inline int16_t filt_var(int16_t za0)  //filters build with www.micromodeler.com
         //case 6: zb0=(1*za0+2*za1+1*za2)/2+(107L*zb1-57L*zb2)/64; break; //600Hz+-50Hz
         //case 7: zb0=(0*za0+1*za1+0*za2)+(110L*zb1-61L*zb2)/64; break; //600Hz+-25Hz
         
-        case 4: zb0=(0*za0+1*za1+0*za2)+(114L*zb1-57L*zb2)/64; break; //600Hz+-250Hz
-        case 5: zb0=(0*za0+1*za1+0*za2)+(113L*zb1-60L*zb2)/64; break; //600Hz+-100Hz
-        case 6: zb0=(0*za0+1*za1+0*za2)+(110L*zb1-62L*zb2)/64; break; //600Hz+-50Hz
-        case 7: zb0=(0*za0+1*za1+0*za2)+(110L*zb1-61L*zb2)/64; break; //600Hz+-18Hz
+        case 4: zb0=(0*za0+1*za1+0*za2)+_SR6(_mulsu(zb1,114)-_mulsu(zb2,57)); break; //600Hz+-250Hz
+        case 5: zb0=(0*za0+1*za1+0*za2)+_SR6(_mulsu(zb1,113)-_mulsu(zb2,60)); break; //600Hz+-100Hz
+        case 6: zb0=(0*za0+1*za1+0*za2)+_SR6(_mulsu(zb1,110)-_mulsu(zb2,62)); break; //600Hz+-50Hz
+        case 7: zb0=(0*za0+1*za1+0*za2)+_SR6(_mulsu(zb1,110)-_mulsu(zb2,61)); break; //600Hz+-18Hz
         //case 8: zb0=(0*za0+1*za1+0*za2)+(110L*zb1-60L*zb2)/64; break; //591Hz+-12Hz
 
         /*case 4: zb0=(0*za0+1*za1+0*za2)+2*zb1-zb2+(-14L*zb1+7L*zb2)/64; break; //600Hz+-250Hz
@@ -2746,16 +2778,16 @@ inline int16_t filt_var(int16_t za0)  //filters build with www.micromodeler.com
         //case 6: zc0=(zb0-2*zb1+zb2)/16+(106L*zc1-56L*zc2)/64; break; //600Hz+-50Hz
         //case 7: zc0=(zb0-2*zb1+zb2)/32+(112L*zc1-62L*zc2)/64; break; //600Hz+-25Hz
         
-        case 4: zc0=(zb0-2*zb1+zb2)/1+(95L*zc1-52L*zc2)/64; break; //600Hz+-250Hz
-        case 5: zc0=(zb0-2*zb1+zb2)/4+(106L*zc1-59L*zc2)/64; break; //600Hz+-100Hz
-        case 6: zc0=(zb0-2*zb1+zb2)/16+(113L*zc1-62L*zc2)/64; break; //600Hz+-50Hz
-        case 7: zc0=(zb0-2*zb1+zb2)/32+(112L*zc1-62L*zc2)/64; break; //600Hz+-18Hz
+        case 4: zc0=(zb0-2*zb1+zb2)+_SR6(_mulsu(zc1,95)-_mulsu(zc2,52)); break; //600Hz+-250Hz
+        case 5: zc0=((zb0-2*zb1+zb2+2)>>2)+_SR6(_mulsu(zc1,106)-_mulsu(zc2,59)); break; //600Hz+-100Hz
+        case 6: zc0=((zb0-2*zb1+zb2+8)>>4)+_SR6(_mulsu(zc1,113)-_mulsu(zc2,62)); break; //600Hz+-50Hz
+        case 7: zc0=((zb0-2*zb1+zb2+16)>>5)+_SR6(_mulsu(zc1,112)-_mulsu(zc2,62)); break; //600Hz+-18Hz
         //case 8: zc0=(zb0-2*zb1+zb2)/64+(113L*zc1-63L*zc2)/64; break; //591Hz+-12Hz
         
         /*case 4: zc0=(zb0-2*zb1+zb2)/1+zc1-zc2+(31L*zc1+12L*zc2)/64; break; //600Hz+-250Hz
-        case 5: zc0=(zb0-2*zb1+zb2)/4+2*zc1-zc2+(-22L*zc1+5L*zc2)/64; break; //600Hz+-100Hz
-        case 6: zc0=(zb0-2*zb1+zb2)/16+2*zc1-zc2+(-15L*zc1+2L*zc2)/64; break; //600Hz+-50Hz
-        case 7: zc0=(zb0-2*zb1+zb2)/16+2*zc1-zc2+(-16L*zc1+2L*zc2)/64; break; //600Hz+-18Hz*/
+        case 5: zc0=((zb0-2*zb1+zb2+2)>>2)+2*zc1-zc2+(-22L*zc1+5L*zc2)/64; break; //600Hz+-100Hz
+        case 6: zc0=((zb0-2*zb1+zb2+8)>>4)+2*zc1-zc2+(-15L*zc1+2L*zc2)/64; break; //600Hz+-50Hz
+        case 7: zc0=((zb0-2*zb1+zb2+8)>>4)+2*zc1-zc2+(-16L*zc1+2L*zc2)/64; break; //600Hz+-18Hz*/
       } 
     }
     zc2=zc1;
@@ -2768,7 +2800,7 @@ inline int16_t filt_var(int16_t za0)  //filters build with www.micromodeler.com
     za1=za0;
     
     //return zc0 / 64; // compensate the 64x front-end gain
-    return zc0 / 8; // compensate the front-end gain
+    return (zc0 + 4) >> 3; // compensate the front-end gain
   }
 }
 
@@ -2790,56 +2822,61 @@ static uint32_t absavg256 = 0;
 volatile uint32_t _absavg256 = 0;
 volatile int16_t i, q;
 
+// AM/FM detector on the complex signal (i, q). The carrier is expected at RX_IF_AM/RX_IF_FM, hence is not affected by the AC-coupling of the ADC inputs.
+// CORDIC (vectoring) is used to obtain magnitude (AM) and phase (FM) with shifts and additions only.
+#define _CORDIC(k, a)  { int16_t t = i; if(q >= 0){ i += q >> k; q -= t >> k; ph += a; } else { i -= q >> k; q += t >> k; ph -= a; } }
+static int16_t rx_level;
+inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additional bit of resolution
+{
+  rx_level = (abs(i) + abs(q)) >> ((mode == AM) ? 1 : 0);  // carrier level for S-meter/squelch; average is 1.27 * magnitude, as for SSB
+#ifdef RX_AC_EQ
+  if(mode == FM){ static int16_t si, sq;  // leaky integrators: y = x + 2*pi*318/7812 * sum(x), moves the 318Hz high-pass corner to 39Hz
+    si += i - ((si + 16) >> 5); i += (si + 2) >> 2;
+    sq += q - ((sq + 16) >> 5); q += (sq + 2) >> 2; }
+#endif
+  uint16_t ph = 0;  // 65536 = 360 degrees
+  if(mode == AM){
+    i = abs(i); q = abs(q);
+  } else {
+    if(i < 0){ i = -i; q = -q; ph = 32768; }
+    if((i < 512) && (abs(q) < 512)){ i <<= 3; q <<= 3; }  // preserve phase resolution on weak signals
+  }
+  _CORDIC(0, 8192); _CORDIC(1, 4836); _CORDIC(2, 2555); _CORDIC(3, 1297);
+  static int32_t dc;
+  int16_t ac;
+  if(mode == AM){
+    ac = i;     // = 1.64 * magnitude
+    ac -= (int16_t)(dc >> 5); dc += ac;  // remove carrier (39Hz high-pass)
+  } else {
+    _CORDIC(4, 651); _CORDIC(5, 326);
+    static uint16_t ph1;
+    ac = (int16_t)(ph - ph1) >> 2;  // frequency = phase difference
+    ph1 = ph;
+    ac -= (int16_t)(dc >> 5); dc += ac;  // remove IF and tuning offset
+    static int16_t lp;
+    lp += (ac - lp) >> 2;  // de-emphasis
+    ac = lp >> 2;
+  }
+  return ac;
+}
+
 inline int16_t slow_dsp(int16_t ac)
 {
   static uint8_t absavg256cnt;
-  if(!(absavg256cnt--)){ _absavg256 = absavg256; absavg256 = 0; } else absavg256 += abs(ac);
+  if(!(absavg256cnt--)){ _absavg256 = absavg256; absavg256 = 0; } else absavg256 += (mode >= FM) ? rx_level : abs(ac);
 
-  if(mode == AM) {
-    ac = magn(i, q);
-   /*
-    * The detector I am using is called a Async complex AM detector.  It is simpler than the squareroot of I^2 + Q^2.
-https://www.dsprelated.com/showarticle/938.php
 
-Since I and Q exists :  ac = abs(i) + abs(q);  and then follow up wth restoring the DC level as above.
-I also added a lowpass filter as shown in the link above.  My code is a Teensy version, so I do not have lowpass filter code for the ATMega328.
-*/
-
-  //  ac = abs(i) + abs(q);
-    { static int16_t dc;   // DC decoupling
-      dc += (ac - dc) / 2;
-      ac = ac - dc; }
-  } else if(mode == FM){
-
-//    static int16_t zi;
-//    ac = ((ac + i) * zi);  // -qh = ac + i
-//    zi =i;
-    //int16_t z0 = _arctan3(q, i);
-    //static int16_t z1;
-    //ac = z0 - z1; // Differentiator
-    //z1 = z0;
-    //static int16_t _q;
-    //_q = (_q + q) / 2;
-    //ac = i * _q;  // quadrature detector */
-    //ac = ((q > 0) == !(i > 0)) ? 128 : -128; // XOR I/Q zero-cross detector
-    ac = abs(i) + abs(q);
-    { static int16_t dc;   // DC decoupling
-      dc += (ac - dc) / 2;
-      ac = ac - dc; }
-  }  // needs: p.12 https://www.veron.nl/wp-content/uploads/2014/01/FmDemodulator.pdf
-  else {  ; }  // USB, LSB, CW
-
+  // With AGC, volume is applied after NR and filter, otherwise these would operate on 6..7 bits only (rounding noise).
+  uint8_t sr = 2;  // headroom for NR/filter
+  if(mode == FM) { ; } else  // constant level, no AGC needed
 #ifdef FAST_AGC
   if(agc == 2) {
-    ac = process_agc(ac);
-    ac = ac >> (16-volume);
+    ac = process_agc(ac) >> 2;
   } else if(agc == 1){
-    ac = process_agc_fast(ac);
-    ac = ac >> (16-volume);
+    ac = process_agc_fast(ac) >> 4; sr = 4;  // this AGC does not attenuate, hence needs more headroom
 #else
   if(agc == 1){
-    ac = process_agc_fast(ac);
-    ac = ac >> (16-volume);
+    ac = process_agc_fast(ac) >> 4; sr = 4;  // this AGC does not attenuate, hence needs more headroom
 #endif //!FAST_AGC
   } else {
     //ac = ac >> (16-volume);
@@ -2848,10 +2885,15 @@ I also added a lowpass filter as shown in the link above.  My code is a Teensy v
     else
       ac = ac << (volume-13);
   }
+  if(agc || mode == FM) ac = min(max(ac, -480), 480);  // prevents overflow in filter
   if(nr) ac = process_nr(ac);
 
 //  if(filt) ac = filt_var(ac) << 2;
   if(filt) ac = filt_var(ac);
+  if(agc || mode == FM){
+    int8_t sh = 16 - sr - volume;
+    if(sh > 0) ac = (ac + (1 << (sh - 1))) >> sh; else ac = ac << -sh;
+  }
 /*
   if(mode == CW){
     if(cwdec){  // CW decoder enabled?
@@ -2998,20 +3040,29 @@ void process(int16_t i_ac2, int16_t q_ac2)
   ozd2 = od1;
   ozd1 = ac3;
 #endif  //AF_OUT
+  int16_t ac;
+  if(mode >= FM){  // FM, AM: no side-band rejection needed, so skip Hilbert transform
+    uint8_t sr = (mode == AM && att2) ? att2 - 1 : att2;
+    ac = demod_am_fm(i_ac2 >> sr, q_ac2 >> sr);
+  } else {
   int16_t qh;
   {
     q_ac2 >>= att2;  // digital gain control
-    static int16_t v[14];  // Process Q (down-sampled) samples
+    static int16_t vq[2][7];  // Process Q (down-sampled) samples; only even delays are used, so even and odd samples have their own delay-line (halves the data moves)
+    static uint8_t odd;
+    odd ^= 1; int16_t *v = vq[odd];  // v[0..6] = q delayed by 14, 12, 10, 8, 6, 4, 2
     // Hilbert transform, BasicDSP model:  outi= fir(inl,  0, 0, 0, 0, 0,  0,  0, 1,   0, 0,   0, 0,  0, 0, 0, 0); outq = fir(inr, 2, 0, 8, 0, 21, 0, 79, 0, -79, 0, -21, 0, -8, 0, -2, 0) / 128;
-    qh = ((v[0] - q_ac2) + (v[2] - v[12]) * 4) / 64 + ((v[4] - v[10]) + (v[6] - v[8])) / 8 + ((v[4] - v[10]) * 5 - (v[6] - v[8]) ) / 128 + (v[6] - v[8]) / 2; // Hilbert transform, 43dB side-band rejection in 650..3400Hz (@8kSPS) when used in image-rejection scenario; (Hilbert transform require 4 additional bits)
-    //qh = ((v[0] - q_ac2) * 2 + (v[2] - v[12]) * 8 + (v[4] - v[10]) * 21 + (v[6] - v[8]) * 15) / 128 + (v[6] - v[8]) / 2; // Hilbert transform, 40dB side-band rejection in 400..1900Hz (@4kSPS) when used in image-rejection scenario; (Hilbert transform require 5 additional bits)
-    v[0] = v[1]; v[1] = v[2]; v[2] = v[3]; v[3] = v[4]; v[4] = v[5]; v[5] = v[6]; v[6] = v[7]; v[7] = v[8]; v[8] = v[9]; v[9] = v[10]; v[10] = v[11]; v[11] = v[12]; v[12] = v[13]; v[13] = q_ac2;
+    int16_t d1 = v[2] - v[5], d2 = v[3] - v[4];
+    qh = (((v[0] - q_ac2) + (v[1] - v[6]) * 4) >> 6) + ((d1 + d2) >> 3) + ((d1 * 5 - d2) >> 7) + (d2 >> 1); // Hilbert transform, 43dB side-band rejection in 650..3400Hz (@8kSPS) when used in image-rejection scenario; (Hilbert transform require 4 additional bits)
+    v[0] = v[1]; v[1] = v[2]; v[2] = v[3]; v[3] = v[4]; v[4] = v[5]; v[5] = v[6]; v[6] = q_ac2;
   }
   i_ac2 >>= att2;  // digital gain control
-  static int16_t v[7];  // Post processing I and Q (down-sampled) results
-  i = i_ac2; q = q_ac2;   // tbd: this can be more efficient
-  int16_t i = v[0]; v[0] = v[1]; v[1] = v[2]; v[2] = v[3]; v[3] = v[4]; v[4] = v[5]; v[5] = v[6]; v[6] = i_ac2;  // Delay to match Hilbert transform on Q branch
-  ac3 = slow_dsp(-i - qh);  //inverting I and Q helps dampening a feedback-loop between PWM out and ADC inputs
+  static int16_t vi[8]; static uint8_t vn;  // I delay-line (circular), delay of 7 to match Hilbert transform on Q branch
+  vi[vn] = i_ac2; vn = (vn + 1) & 7;
+  int16_t i = vi[vn];
+  ac = -i - qh;
+  }
+  ac3 = slow_dsp(ac);  //inverting I and Q helps dampening a feedback-loop between PWM out and ADC inputs
 
 #ifdef OUTLET
   tc--;
@@ -3711,12 +3762,14 @@ uint32_t max_absavg256 = 0;
 int16_t dbm;
 
 static int16_t smeter_cnt = 0;
+uint8_t squelch_level = 0;
 
 int16_t smeter(int16_t ref = 0)
 {
-  max_absavg256 = max(_absavg256, max_absavg256); // peak
+  noInterrupts(); uint32_t avg = _absavg256; interrupts();  // atomic read, value is updated by RX interrupt
+  max_absavg256 = max(avg, max_absavg256); // peak
 
-  if((smode) && ((++smeter_cnt % 2048) == 0)){   // slowed down display slightly
+  if((smode || squelch_level) && ((++smeter_cnt % 2048) == 0)){   // slowed down display slightly
     float rms = (float)max_absavg256 * (float)(1 << att2);
     if(dsp_cap == SDR) rms /= (256.0 * 1024.0 * (float)R * 8.0 * 500.0 * 1.414 / (0.707 * 1.1));   // = -98.8dB  1 rx gain stage: rmsV = ADC value * AREF / [ADC DR * processing gain * receiver gain * "RMS compensation"]
     else               rms /= (256.0 * 1024.0 * (float)R * 2.0 * 100.0 * 120.0 / (1.750 * 5.0));   // = -94.6dB
@@ -3769,8 +3822,6 @@ int16_t smeter(int16_t ref = 0)
   return dbm;
 }
 
-uint8_t squelch_level = 0;
-
 void process_squelch() {
   if (squelch_level > 0) {
     // Relies on s-meter function to decide if the squelch should be opened or not
@@ -3778,6 +3829,20 @@ void process_squelch() {
     if (s >= squelch_level) squelch_open = true;
     else squelch_open = false; 
   } else squelch_open = true; 
+}
+
+// LO shift during RX with respect to dial frequency: RIT and low-IF for AM/FM
+inline int16_t rx_shift()
+{
+  int16_t df = 0;
+#ifdef RIT_ENABLE
+  df = rit;
+#endif
+#ifdef RX_LOW_IF
+  if(mode == AM) df -= RX_IF_AM;
+  if(mode == FM) df -= RX_IF_FM;
+#endif
+  return df;
 }
 
 void start_rx()
@@ -3889,9 +3954,7 @@ void switch_rxtx(uint8_t tx_enable){
 #endif //PTX
       lcd.setCursor(15, 1); lcd.print('T');
       if(mode == CW){ si5351.freq_calc_fast(-cw_offset); si5351.SendPLLRegisterBulk(); } // for CW, TX at freq
-#ifdef RIT_ENABLE
-      else if(rit){ si5351.freq_calc_fast(0); si5351.SendPLLRegisterBulk(); }
-#endif //RIT_ENABLE
+      else if(rx_shift()){ si5351.freq_calc_fast(0); si5351.SendPLLRegisterBulk(); }  // for others, undo RIT and low-IF shift
       si5351.SendRegister(SI_CLK_OE, TX1RX0);
       OCR1AL = 0x80; // make sure SIDETONE is set at 2.5V
       if((!mox) && (mode != CW)) TCCR1A &= ~(1 << COM1A1); // disable SIDETONE, prevent interference during SSB TX
@@ -3933,11 +3996,7 @@ void switch_rxtx(uint8_t tx_enable){
         digitalWrite(PTX, LOW);   // TX (disable TX)
 #endif //PTX
       }
-#ifdef RIT_ENABLE
-      si5351.freq_calc_fast(rit); si5351.SendPLLRegisterBulk();  // restore original PLL RX frequency
-#else
-      si5351.freq_calc_fast(0); si5351.SendPLLRegisterBulk();  // restore original PLL RX frequency
-#endif //RIT_ENABLE
+      si5351.freq_calc_fast(rx_shift()); si5351.SendPLLRegisterBulk();  // restore original PLL RX frequency
 #ifdef SWR_METER
       if(swrmeter > 0) { show_banner(); lcd.print("                "); }
 #endif
@@ -5767,9 +5826,7 @@ void loop()
     else
       si5351.freq(freq, 0, rx_ph_q/*0, 90*/);  // RX in USB, ...
 
-#ifdef RIT_ENABLE
-    if(rit){ si5351.freq_calc_fast(rit); si5351.SendPLLRegisterBulk(); }
-#endif //RIT_ENABLE
+    if(rx_shift()){ si5351.freq_calc_fast(rx_shift()); si5351.SendPLLRegisterBulk(); }
     //interrupts();
   }
   
