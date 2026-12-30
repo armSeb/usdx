@@ -1,0 +1,538 @@
+// Receiver DSP: AGC, noise reduction, filters, AM/FM detector, SDR sampling
+#pragma once
+
+#define F_SAMP_PWM (78125/1)
+//#define F_SAMP_RX 78125  // overrun, do not use
+#define F_SAMP_RX 62500
+//#define F_SAMP_RX 52083
+//#define F_SAMP_RX 44643
+//#define F_SAMP_RX 39062
+//#define F_SAMP_RX 34722
+//#define F_SAMP_RX 31250
+//#define F_SAMP_RX 28409
+#define F_ADC_CONV (192307/2)  //was 192307/1, but as noted this produces clicks in audio stream. Slower ADC clock cures this (but is a problem for VOX when sampling mic-input simulatanously).
+
+#ifdef FAST_AGC
+volatile uint8_t agc = 2;
+#else
+volatile uint8_t agc = 1;
+#endif
+volatile uint8_t nr = 0;
+volatile uint8_t att = 0;
+uint8_t auto_att = 0;  // automatic attenuator (FM): 0 = off, 1 = -20dB, 2 = -33dB
+#define EFF_ATT  (att | ((auto_att == 0) ? 0 : (auto_att == 1) ? 2 : 3))
+volatile uint8_t att2 = 2;  // Minimum att2 increased, to prevent numeric overflow on strong signals
+volatile uint8_t _init = 0;
+
+// Old AGC algorithm which only increases gain, but does not decrease it for very strong signals.
+// Maximum possible gain is x32 (in practice, x31) so AGC range is x1 to x31 = 30dB approx.
+// Decay time is fine (about 1s) but attack time is much slower than I like.
+// For weak/medium signals it aims to keep the sample value between 1024 and 2048.
+static int16_t gain = 1024;
+inline int16_t process_agc_fast(int16_t in)
+{
+  int16_t out = (gain >= 1024) ? (gain >> 10) * in : in;
+  int16_t accum = (1 - abs(out >> 10));
+  if((INT16_MAX - gain) > accum) gain = gain + accum;
+  if(gain < 1) gain = 1;
+  return out;
+}
+
+// Contribution by Alan, M0PUB: Experimental new AGC algorithm.
+// ASSUMES: Input sample values are constrained to a maximum of +/-4096 to avoid integer overflow in earlier
+// calculations.
+//
+// This algorithm aims to keep signals between a peak sample value of 1024 - 1536, with fast attack but slow
+// decay.
+//
+// The variable centiGain actually represents the applied gain x 128 - i.e. the numeric gain applied is centiGain/128
+//
+// Since the largest valid input sample has a value of +/- 4096, centiGain should never be less than 32 (i.e.
+// a 'gain' of 0.25). The maximum value for centiGain is 32767, and hence a gain of 255. So the AGC range
+// is 0.25:255, or approx. 60dB.
+//
+// Variable 'slowdown' allows the decay time to be slowed down so that it is not directly related to the value
+// of centiCount.
+
+static int16_t centiGain = 128;
+#define DECAY_FACTOR 400      // AGC decay occurs <DECAY_FACTOR> slower than attack.
+static uint16_t decayCount = DECAY_FACTOR;
+#define HI(x)  ((x) >> 8)
+#define LO(x)  ((x) & 0xFF)
+
+inline int16_t process_agc(int16_t in)
+{
+  static bool small = true;
+  int16_t out;
+
+  if(centiGain >= 128){
+    int32_t l = (int32_t)(centiGain >> 5) * in;         // net gain >= 1
+    out = (l > INT16_MAX) ? INT16_MAX : (l < -INT16_MAX) ? -INT16_MAX : l;  // saturate instead of wrap-around on sudden strong signals
+  } else
+    { int32_t l = (int32_t)(centiGain >> 2) * (in >> 3);  // net gain < 1
+    out = (l > INT16_MAX) ? INT16_MAX : (l < -INT16_MAX) ? -INT16_MAX : l; }
+  out >>= 2;
+
+  if(HI(abs(out)) > HI(1536) && centiGain > 16){
+    centiGain -= (centiGain >> 4);       // Fast attack time when big signal encountered (relies on CentiGain >= 16)
+  } else {
+    if(HI(abs(out)) > HI(1024))
+      small = false;
+    if(--decayCount == 0){               // But slow ramp up of gain when signal disappears
+      if(small){                         // 400 samples below lower threshold - increase gain
+        if(centiGain < (INT16_MAX-(INT16_MAX >> 4)))
+          centiGain += (centiGain >> 4);
+        else
+          centiGain = INT16_MAX;
+      }
+      decayCount = DECAY_FACTOR;
+      small = true;
+    }
+  }
+  return out;
+}
+
+inline int16_t process_nr(int16_t in)
+{
+
+
+  static int16_t ea1;
+  ea1 += (in - ea1) >> (nr-1);
+
+  return ea1;
+}
+
+#define N_FILT 7
+uint8_t prev_filt[] = { 0 , 4 }; // default filter for modes resp. CW, SSB
+
+/* basicdsp filter simulation:
+  samplerate=7812
+  za0=in
+  p1=slider1*10
+  p2=slider2*10
+  p3=slider3*10
+  p4=slider4*10
+  zb0=(za0+2*za1+za2)/2-(p1*zb1+p2*zb2)/16
+  zc0=(zb0+2*zb1+zb2)/4-(p3*zc1+p4*zc2)/16
+  zc2=zc1
+  zc1=zc0
+  zb2=zb1
+  zb1=zb0
+  za2=za1
+  za1=za0
+  out=zc0
+
+  samplerate=7812
+  za0=in
+  p1=slider1*100+100
+  p2=slider2*100
+  p3=slider3*100+100
+  p4=slider4*100
+  zb0=(za0+2*za1+za2)-(-p1*zb1+p2*zb2)/64
+  zc0=(zb0-2*zb1+zb2)/8-(-p3*zc1+p4*zc2)/64
+  zc2=zc1
+  zc1=zc0
+  zb2=zb1
+  zb1=zb0
+  za2=za1
+  za1=za0
+  out=zc0/8
+*/
+// signed 16-bit * unsigned 8-bit = 32-bit multiplication in 11 cycles (instead of __mulhisi3 call)
+inline int32_t _mulsu(int16_t x, uint8_t k)
+{
+  int32_t r;
+  asm volatile("mul %A1, %2 \n\t movw %A0, r0 \n\t mulsu %B1, %2 \n\t sbc %D0, %D0 \n\t mov %C0, r1 \n\t clr r1 \n\t add %B0, r0 \n\t adc %C0, r1 \n\t adc %D0, r1"
+               : "=&r" (r) : "a" (x), "a" (k) : "r0");
+  return r;
+}
+#define _BQ(a, b, c)  ((int16_t)((uint16_t)(a) + (uint16_t)(b) + (uint16_t)(c)))  // sum modulo 2^16
+#define _SR6(x)  ((int16_t)((((x) + 32) << 2) >> 8))  // rounded division by 64
+
+inline int16_t filt_var(int16_t za0)  //filters build with www.micromodeler.com
+{
+  static int16_t za1,za2;
+  static int16_t zb0,zb1,zb2;
+  static int16_t zc0,zc1,zc2;
+
+  if(filt < 4)
+  {  // for SSB filters
+    // 1st Order (SR=8kHz) IIR in Direct Form I, 8x8:16
+    // M0PUB: There was a bug here, since za1 == zz1 at this point in the code, and the old algorithm for the 300Hz high-pass was:
+    // After correction, this filter still introduced almost 6dB attenuation, so I adjusted the coefficients
+    static int16_t zz1,zz2;
+    zz2=zz1;
+    zz1=za0;
+    za0=_BQ(30*(za0-zz2)+16, 25*za1, 0)>>5;                        //300-Hz high-pass; feedback from previous output (za1). NOTE: with zz1 (=current input) as below, this is a FIR with +10dB treble boost instead
+
+    // 4th Order (SR=7812Hz) Chebyshev 0.5dB; 16-bit arithmetic (intermediate wrap-around cancels out, input is limited by slow_dsp)
+    { int16_t sa = za0+2*za1+za2;
+    switch(filt){
+      case 1: zb0=_BQ(9*sa+16, -12*zb1, -6*zb2)>>5; zc0=_BQ(32*(zb0+2*zb1+zb2)+16, -40*zc1, -25*zc2)>>5; break;   // 0-2900Hz
+      case 2: zb0=_BQ(9*sa+32, 11*zb1, -11*zb2)>>6; zc0=_BQ(32*(zb0+2*zb1+zb2)+16, -21*zc1, -23*zc2)>>5; break;   // 0-2400Hz
+      case 3: zb0=_BQ(3*sa+32, 46*zb1, -17*zb2)>>6; zc0=_BQ(32*(zb0+2*zb1+zb2)+16, 5*zc1, -23*zc2)>>5; break;   // 0-1800Hz
+    } }
+
+    zc2=zc1;
+    zc1=zc0;
+
+    zb2=zb1;
+    zb1=zb0;
+
+    za2=za1;
+    za1=za0;
+
+    return zc0;
+  } else { // for CW filters
+    //   (2nd Order (SR=4465Hz) IIR in Direct Form I, 8x8:16), adding 64x front-gain (to deal with later division)
+    {
+      switch(filt){
+
+        case 4: zb0=(0*za0+1*za1+0*za2)+_SR6(_mulsu(zb1,114)-_mulsu(zb2,57)); break; //600Hz+-250Hz
+        case 5: zb0=(0*za0+1*za1+0*za2)+_SR6(_mulsu(zb1,113)-_mulsu(zb2,60)); break; //600Hz+-100Hz
+        case 6: zb0=(0*za0+1*za1+0*za2)+_SR6(_mulsu(zb1,110)-_mulsu(zb2,62)); break; //600Hz+-50Hz
+        case 7: zb0=(0*za0+1*za1+0*za2)+_SR6(_mulsu(zb1,110)-_mulsu(zb2,61)); break; //600Hz+-18Hz
+
+      }
+
+      switch(filt){
+
+        case 4: zc0=(zb0-2*zb1+zb2)+_SR6(_mulsu(zc1,95)-_mulsu(zc2,52)); break; //600Hz+-250Hz
+        case 5: zc0=((zb0-2*zb1+zb2+2)>>2)+_SR6(_mulsu(zc1,106)-_mulsu(zc2,59)); break; //600Hz+-100Hz
+        case 6: zc0=((zb0-2*zb1+zb2+8)>>4)+_SR6(_mulsu(zc1,113)-_mulsu(zc2,62)); break; //600Hz+-50Hz
+        case 7: zc0=((zb0-2*zb1+zb2+16)>>5)+_SR6(_mulsu(zc1,112)-_mulsu(zc2,62)); break; //600Hz+-18Hz
+
+      }
+    }
+    zc2=zc1;
+    zc1=zc0;
+
+    zb2=zb1;
+    zb1=zb0;
+
+    za2=za1;
+    za1=za0;
+
+    return (zc0 + 4) >> 3; // compensate the front-end gain
+  }
+}
+
+static uint32_t absavg256 = 0;
+volatile uint32_t _absavg256 = 0;
+volatile int16_t i, q;
+
+// AM/FM detector on the complex signal (i, q). The carrier is expected at RX_IF_AM/RX_IF_FM, hence is not affected by the AC-coupling of the ADC inputs.
+// CORDIC (vectoring) is used to obtain magnitude (AM) and phase (FM) with shifts and additions only.
+static inline __attribute__((always_inline)) int16_t mul8(int16_t x, uint8_t m)  // returns (x * m) >> 8, 9 cycles; also used as fast shift
+{
+  int16_t y;
+  asm volatile("mul %A1, %2 \n\t mov %A0, r1 \n\t mulsu %B1, %2 \n\t clr %B0 \n\t add %A0, r0 \n\t adc %B0, r1 \n\t clr r1" : "=&r" (y) : "a" (x), "a" (m) : "r0");
+  return y;
+}
+#define _SHR(x, k)  (((k) > 2) ? mul8(x, 256 >> (k)) : (x) >> (k))
+#define _CORDIC(k, a)  { int16_t t = i; if(q >= 0){ i += _SHR(q, k); q -= _SHR(t, k); ph += a; } else { i -= _SHR(q, k); q += _SHR(t, k); ph -= a; } }
+static int16_t rx_level;
+volatile uint8_t fm_treble = 3;    // FM RX treble: 0 = dark .. 4 = flat response 150..3000Hz
+volatile int16_t fm_off = 0;       // measured carrier position; unit 0.477Hz
+volatile uint16_t fm_level = 0;    // average carrier magnitude (unattenuated by att2); about 13400 when the ADC just clips
+volatile uint8_t fm_mute = 0;      // mutes the audio for this number of blocks (4ms)
+static uint8_t fm_gate = 0;        // audio gain 16 (no carrier) .. 255 (carrier)
+static uint16_t fm_mean;           // average magnitude of previous block
+static __uint24 fm_summ, fm_sumd;  // sum of magnitude, sum of deviation from average magnitude
+static uint8_t fm_cnt;
+
+// Noise suppression for FM: a carrier has a constant magnitude, noise has not (average deviation about 40%).
+// So without carrier the discriminator noise is attenuated, independent of the signal strength.
+void __attribute__((noinline)) fm_block()  // called every 32 samples (4ms), magnitude is taken from half of these
+{
+  static int32_t dev; static uint8_t open;
+  uint16_t mean = fm_summ >> 4;
+  dev += ((int32_t)fm_sumd - dev) >> 3;
+  fm_summ = 0; fm_sumd = 0; fm_cnt = 16;
+  if((dev < (int32_t)mean * 5) || (mean > (6000 >> att2))) open = 1;  // deviation < 31% (5/16), or (almost) clipping signal
+  else if(dev > (int32_t)mean * 6) open = 0;                       // deviation > 37% (6/16)
+  fm_mean = mean;
+  fm_level = (mean >= (0xffffU >> att2)) ? 0xffff : mean << att2;
+  if(fm_mute){ fm_mute--; fm_gate = 0; }
+  else if(open) fm_gate = (fm_gate > 191) ? 255 : fm_gate + 64;
+  else fm_gate = (fm_gate > 48) ? fm_gate - 32 : 24;
+}
+inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additional bit of resolution
+{
+  rx_level = (abs(i) + abs(q)) >> ((mode == AM) ? 1 : 0);  // carrier level for S-meter/squelch; average is 1.27 * magnitude, as for SSB
+  static uint8_t odd;
+  if(mode == FM){
+    static int32_t di, dq;  // remove DC offset of the ADC (few LSB): otherwise amplified by the equaliser below, and audible as a 500Hz tone (beat with the carrier)
+    i -= (int16_t)(di >> 8);
+    q -= (int16_t)(dq >> 8);
+    odd = ~odd;             // half of the samples is sufficient, saves CPU time
+    if(fm_mute){ di += (int32_t)i << 4; dq += (int32_t)q << 4; }  // settle fast when attenuator is switched
+    else if(odd) di += i; else dq += q;
+#ifdef RX_AC_EQ
+    static int16_t si, sq;  // leaky integrators: y = x + 2*pi*318/7812 * sum(x), moves the 318Hz high-pass corner to 39Hz
+    // clipped strong signals close to the LO charge the integrators beyond 16 bits, so saturate (a wrap-around gives loud noise)
+    si += i - _SHR(si + 16, 5); si = min(max(si, -24000), 24000); i += (si + 2) >> 2;
+    sq += q - _SHR(sq + 16, 5); sq = min(max(sq, -24000), 24000); q += (sq + 2) >> 2;
+#endif
+  }
+  uint16_t ph = 0;  // 65536 = 360 degrees
+  uint8_t weak = 0;
+  if(mode == AM){
+    i = abs(i); q = abs(q);
+  } else {
+    if(i < 0){ i = -i; q = -q; ph = 32768; }
+    if((i < 512) && (abs(q) < 512)){ i <<= 3; q <<= 3; weak = 1; }  // preserve phase resolution on weak signals
+  }
+  _CORDIC(0, 8192); _CORDIC(1, 4836); _CORDIC(2, 2555); _CORDIC(3, 1297);
+  static int32_t dc;
+  int16_t ac;
+  if(mode == AM){
+    ac = i;     // = 1.64 * magnitude
+    ac -= (int16_t)(dc >> 5); dc += ac;  // remove carrier (39Hz high-pass)
+  } else {
+    _CORDIC(4, 651); _CORDIC(5, 326);
+    static uint16_t ph1;
+    ac = (int16_t)(ph - ph1) >> 2;  // frequency = phase difference
+    ph1 = ph;
+    static int32_t fdc;
+    int16_t o = fdc >> 8;
+    ac -= o; fdc += ac;  // remove IF and tuning offset (5Hz high-pass)
+    if(odd){
+      uint16_t m = i; if(weak) m >>= 3;  // = 1.64 * magnitude
+      fm_summ += m;
+      m -= fm_mean; if((int16_t)m < 0) m = -m;
+      fm_sumd += m;
+      if(--fm_cnt == 0){ fm_off = o; fm_block(); }
+    }
+    static int16_t lp;
+    lp += (ac - lp) >> FM_DEEMPH;  // de-emphasis
+    static int16_t l1;
+    int16_t d = lp - l1; l1 = lp;
+    ac = lp;                       // treble lift (maximum +7dB at 2kHz, +9dB at 3kHz), compensates the loss in the output filter
+    uint8_t tr = fm_treble;
+    if(tr & 4) ac += d;
+    if(tr & 2) ac += d >> 1;
+    if(tr & 1) ac += d >> 2;
+    if(filt){                      // FM has no CPU time left for the IIR filters: first order low-pass instead
+      static int16_t l2;
+      l2 += (ac - l2) >> ((filt > 2) ? 2 : 1);
+      ac = l2;
+    }
+    ac = mul8(mul8(ac, (FM_DEEMPH > 1) ? 32 : 16), fm_gate);
+  }
+  return ac;
+}
+
+inline int16_t slow_dsp(int16_t ac)
+{
+  static uint8_t absavg256cnt;
+  if(!(absavg256cnt--)){ _absavg256 = absavg256; absavg256 = 0; } else absavg256 += (mode >= FM) ? rx_level : abs(ac);
+
+
+  // With AGC, volume is applied after NR and filter, otherwise these would operate on 6..7 bits only (rounding noise).
+  uint8_t sr = 3;  // headroom for NR/filter
+  if(mode == FM) { sr = 4; } else  // +6dB, constant level, no AGC needed
+#ifdef FAST_AGC
+  if(agc == 2) {
+    ac = process_agc(ac) >> 3;
+  } else if(agc == 1){
+    ac = process_agc_fast(ac) >> 4; sr = 4;  // this AGC does not attenuate, hence needs more headroom
+#else
+  if(agc == 1){
+    ac = process_agc_fast(ac) >> 4; sr = 4;  // this AGC does not attenuate, hence needs more headroom
+#endif //!FAST_AGC
+  } else {
+    if(volume <= 13)    // if no AGC allow volume control to boost weak signals
+      ac = ac >> (13-volume);
+    else
+      ac = ac << (volume-13);
+  }
+  if(mode != FM) ac = min(max(ac, -290), 290);  // filter stages have a worst-case gain of 3.5 and wrap around above 1023
+  if(nr) ac = process_nr(ac);
+
+  if(filt && (mode != FM)) ac = filt_var(ac);
+  // from here the audio has 2 additional bits of resolution, these are used by the noise-shaper in the output stage
+  if(agc || mode == FM){
+    int8_t sh = 14 - sr - volume;
+    if(sh > 0) ac = (ac + (1 << (sh - 1))) >> sh; else ac = min(max(ac, -(2000 >> -sh)), 2000 >> -sh) << -sh;
+  } else ac = min(max(ac, -500), 500) << 2;
+#ifdef CW_DECODER
+  if(mode == CW) if(!(absavg256cnt % 64)){ _amp32 = amp32; amp32 = 0; } else amp32 += abs(ac) >> 2;
+#endif  //CW_DECODER
+
+
+  ac = min(max(ac, -2000), 2000);  // output stage has a gain of 16
+#ifdef QCX
+  if(!dsp_cap) return 0;  // in QCX-SSB mode (no DSP), slow_dsp() should return 0 (in order to prevent upsampling filter to generate audio)
+#endif
+
+  // Return audio only if squelch is open
+  if (squelch_open)
+    return ac;
+  else
+    return 0;
+
+}
+
+#ifdef TESTBENCH
+// Sine table with 72 entries results in 868Hz sine wave at effective sampling rate of 31250 SPS
+// for each of I and Q, since thay are sampled alternately, and hence I (for example) only
+// gets 36 samples from this table before looping.
+const int8_t sine[] = {
+  11, 22, 33, 43, 54, 64, 73, 82, 90, 97, 104, 110, 115, 119, 123, 125, 127, 127, 127, 125, 123, 119, 115, 110, 104, 97, 90, 82, 73, 64, 54, 43, 33, 22, 11, 0, -11, -22, -33, -43, -54, -64, -73, -82, -90, -97, -104, -110, -115, -119, -123, -125, -127, -127, -127, -125, -123, -119, -115, -110, -104, -97, -90, -82, -73, -64, -54, -43, -33, -22, -11, 0
+};
+
+// Short Sine table with 36 entries results in 1736Hz sine wave at effective sampling rate of 62500 SPS.
+
+uint8_t ncoIdx = 0;
+int16_t NCO_Q()
+{
+  ncoIdx++;
+  if(ncoIdx >= sizeof(sine))
+    ncoIdx = 0;
+  return (int16_t(sine[ncoIdx])) << 2;
+}
+
+int16_t NCO_I()
+{
+  uint8_t i;
+
+  ncoIdx++;
+  if(ncoIdx >= sizeof(sine))
+    ncoIdx = 0;
+
+  i = ncoIdx + (sizeof(sine) / 4);  // Advance by 90 degrees
+  if(i >= sizeof(sine))
+    i -= sizeof(sine);
+  return (int16_t(sine[i])) << 2;
+}
+#endif // TESTBENCH
+
+volatile uint8_t cat_streaming = 0;
+volatile uint8_t _cat_streaming = 0;
+
+typedef void (*func_t)(void);
+volatile func_t func_ptr;
+#undef  R  // Decimating 2nd Order CIC filter
+#define R 4  // Rate change from 62500/2 kSPS to 7812.5SPS, providing 12dB gain
+volatile uint8_t admux[3];
+volatile int16_t ocomb, qh;
+volatile uint8_t rx_state = 0;
+
+#pragma GCC push_options
+#pragma GCC optimize ("Ofast")  // compiler-optimization for speed
+
+// Non-recursive CIC Filter (M=2, R=4) implementation, so two-stages of (followed by down-sampling with factor 2):
+// H1(z) = (1 + z^-1)^2 = 1 + 2*z^-1 + z^-2 = (1 + z^-2) + (2) * z^-1 = FA(z) + FB(z) * z^-1;
+// with down-sampling before stage translates into poly-phase components: FA(z) = 1 + z^-1, FB(z) = 2
+// Non-recursive CIC Filter (M=4) implementation (for second-stage only):
+// H1(z) = (1 + z^-1)^4 = 1 + 4*z^-1 + 6*z^-2 + 4*z^-3 + z^-4 = 1 + 6*z^-2 + z^-4 + (4 + 4*z^-2) * z^-1 = FA(z) + FB(z) * z^-1;
+// with down-sampling before stage translates into poly-phase components: FA(z) = 1 + 6*z^-1 + z^-2, FB(z) = 4 + 4*z^-1
+// M=3 FA(z) = 1 + 3*z^-1, FB(z) = 3 + z^-1
+// source: Lyons Understanding Digital Signal Processing 3rd edition 13.24.1
+
+/* Basicdsp simulation:
+# M=2 FA(z) = 1 + z^-1, FB(z) = 2
+# M=3 FA(z) = 1 + 3*z^-1, FB(z) = 3 + z^-1
+# M=4 FA(z) = 1 + 6*z^-1 + z^-2, FB(z) = 4 + 4*z^-1
+samplerate=28000
+x=x+1
+clk1=mod1(x/2)*2
+y=y+clk1
+clk2=mod1(y/2)*2
+#s1=clk1*fir(in, 1, 2, 1, 0)/16
+#s2=clk2*fir(s1, 1, 0, 2, 0, 1, 0, 0)/16
+#s1=clk1*fir(in, 1, 3, 3, 1, 0)/16
+#s2=clk2*fir(s1, 1, 0, 3, 0, 3, 0, 1, 0, 0)/16
+s1=clk1*fir(in, 1, 4, 6, 4, 1, 0)/16
+s2=clk2*fir(s1, 1, 0, 4, 0, 6, 0, 4, 0, 1, 0, 0)/16
+out=s2
+ */
+
+static uint8_t tc = 0;
+void process(int16_t i_ac2, int16_t q_ac2)
+{
+  static int16_t ac3;
+#ifdef CAT_STREAMING
+  //while (!( UCSR0A & (1<<UDRE0)));  // wait for empty buffer
+  if(cat_streaming){ uint8_t out = (ac3 >> 2) + 128; if(out == ';') out++; Serial.write(out); }  //UDR0 = (uint8_t)(ac3 + 128);   // from:  https://www.xanthium.in/how-to-avr-atmega328p-microcontroller-usart-uart-embedded-programming-avrgcc
+#endif // CAT_STREAMING
+  static int16_t ozd1, ozd2;  // Output stage
+  if(_init){ ac3 = 0; ozd1 = 0; ozd2 = 0; _init = 0; } // hack: on first sample init accumlators of further stages (to prevent instability)
+  int16_t od1 = ac3 - ozd1; // Comb section
+  ocomb = od1 - ozd2;
+  if(tc++ == 0)   // prevent recursion
+  //if(tc++ > 16)   // prevent recursion
+  interrupts();  // hack, since slow_dsp process exceeds rx sample-time, allow subsequent 7 interrupts for further rx sampling while processing, prevent nested interrupts with tc
+  ozd2 = od1;
+  ozd1 = ac3;
+  int16_t ac;
+  if(mode >= FM){  // FM, AM: no side-band rejection needed, so skip Hilbert transform
+    uint8_t sr = (mode == AM && att2) ? att2 - 1 : att2;
+    ac = demod_am_fm(i_ac2 >> sr, q_ac2 >> sr);
+  } else {
+  int16_t qh;
+  {
+    q_ac2 >>= att2;  // digital gain control
+    static int16_t vq[2][7];  // Process Q (down-sampled) samples; only even delays are used, so even and odd samples have their own delay-line (halves the data moves)
+    static uint8_t odd;
+    odd ^= 1; int16_t *v = vq[odd];  // v[0..6] = q delayed by 14, 12, 10, 8, 6, 4, 2
+    // Hilbert transform, BasicDSP model:  outi= fir(inl,  0, 0, 0, 0, 0,  0,  0, 1,   0, 0,   0, 0,  0, 0, 0, 0); outq = fir(inr, 2, 0, 8, 0, 21, 0, 79, 0, -79, 0, -21, 0, -8, 0, -2, 0) / 128;
+    int16_t d1 = v[2] - v[5], d2 = v[3] - v[4];
+    qh = (((v[0] - q_ac2) + (v[1] - v[6]) * 4) >> 6) + ((d1 + d2) >> 3) + ((d1 * 5 - d2) >> 7) + (d2 >> 1); // Hilbert transform, 43dB side-band rejection in 650..3400Hz (@8kSPS) when used in image-rejection scenario; (Hilbert transform require 4 additional bits)
+    v[0] = v[1]; v[1] = v[2]; v[2] = v[3]; v[3] = v[4]; v[4] = v[5]; v[5] = v[6]; v[6] = q_ac2;
+  }
+  i_ac2 >>= att2;  // digital gain control
+  static int16_t vi[8]; static uint8_t vn;  // I delay-line (circular), delay of 7 to match Hilbert transform on Q branch
+  vi[vn] = i_ac2; vn = (vn + 1) & 7;
+  int16_t i = vi[vn];
+  ac = -i - qh;
+  }
+  ac3 = slow_dsp(ac);  //inverting I and Q helps dampening a feedback-loop between PWM out and ADC inputs
+
+  tc--;
+}
+static int16_t i_s0za1, i_s0zb0, i_s0zb1, i_s1za1, i_s1zb0, i_s1zb1;
+static int16_t q_s0za1, q_s0zb0, q_s0zb1, q_s1za1, q_s1zb0, q_s1zb1, q_ac2;
+
+#define M_SR  1  // CIC N=3
+void sdr_rx_00(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_01;  int16_t i_s1za0 = (ac + (i_s0za1 + i_s0zb0) * 3 + i_s0zb1) >> M_SR; i_s0za1 = ac; int16_t ac2 = (i_s1za0 + (i_s1za1 + i_s1zb0) * 3 + i_s1zb1); i_s1za1 = i_s1za0; process(ac2, q_ac2); }
+void sdr_rx_02(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_03;  i_s0zb1 = i_s0zb0; i_s0zb0 = ac; }
+void sdr_rx_04(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_05;  i_s1zb1 = i_s1zb0; i_s1zb0 = (ac + (i_s0za1 + i_s0zb0) * 3 + i_s0zb1) >> M_SR; i_s0za1 = ac; }
+void sdr_rx_06(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_07;  i_s0zb1 = i_s0zb0; i_s0zb0 = ac; }
+void sdr_rx_01(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_02;  q_s0zb1 = q_s0zb0; q_s0zb0 = ac; }
+void sdr_rx_03(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_04;  q_s1zb1 = q_s1zb0; q_s1zb0 = (ac + (q_s0za1 + q_s0zb0) * 3 + q_s0zb1) >> M_SR; q_s0za1 = ac; }
+void sdr_rx_05(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_06;  q_s0zb1 = q_s0zb0; q_s0zb0 = ac; }
+void sdr_rx_07(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_00;  int16_t q_s1za0 = (ac + (q_s0za1 + q_s0zb0) * 3 + q_s0zb1) >> M_SR; q_s0za1 = ac; q_ac2 = (q_s1za0 + (q_s1za1 + q_s1zb0) * 3 + q_s1zb1); q_s1za1 = q_s1za0; }
+static int16_t ozi1, ozi2;
+
+inline int16_t sdr_rx_common_q(){
+  ADMUX = admux[0]; ADCSRA |= (1 << ADSC); int16_t ac = ADC - 511;
+  return ac;
+}
+
+inline int16_t sdr_rx_common_i()
+{
+  ADMUX = admux[1]; ADCSRA |= (1 << ADSC); int16_t adc = ADC - 511;
+  static int16_t prev_adc;
+  int16_t ac = (prev_adc + adc) / 2; prev_adc = adc;
+  if(_init){ ocomb=0; ozi1 = 0; ozi2 = 0; } // hack
+  ozi2 = ozi1 + ozi2;          // Integrator section
+  ozi1 = ocomb + ozi1;
+  static uint8_t ne;           // first order noise-shaping: carry the rounding error of the 8-bit PWM to the next sample
+  int16_t o = ozi2 + ne;
+  ne = o & 0x7f;
+  OCR1AL = min(max((o >> 7) + 128, 0), 255);
+  return ac;
+}
+
+
+ISR(TIMER2_COMPA_vect)  // Timer2 COMPA interrupt
+{
+  func_ptr();
+#ifdef DEBUG
+  numSamples++;
+#endif
+}
+
+#pragma GCC pop_options  // end of DSP section

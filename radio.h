@@ -1,0 +1,254 @@
+// RX/TX switching, attenuator and power-down
+#pragma once
+
+// LO shift during RX with respect to dial frequency: RIT and low-IF for AM/FM
+inline int16_t rx_shift()
+{
+  int16_t df = 0;
+#ifdef RIT_ENABLE
+  df = rit;
+#endif
+#ifdef RX_LOW_IF
+  if(mode == AM) df -= RX_IF_AM;
+  if(mode == FM) df -= RX_IF_FM;
+#endif
+  return df;
+}
+
+void start_rx()
+{
+  _init = 1;
+  rx_state = 0;
+  func_ptr = sdr_rx_00;  //enable RX DSP/SDR
+  adc_start(2, true, F_ADC_CONV*4); admux[2] = ADMUX;  // Note that conversion-rate for TX is factors more
+  if(dsp_cap == SDR){
+//#define SWAP_RX_IQ 1    // Swap I/Q ADC inputs, flips RX sideband
+#ifdef SWAP_RX_IQ
+    adc_start(1, !(EFF_ATT & 0x01)/*true*/, F_ADC_CONV); admux[0] = ADMUX;
+    adc_start(0, !(EFF_ATT & 0x01)/*true*/, F_ADC_CONV); admux[1] = ADMUX;
+#else
+    adc_start(0, !(EFF_ATT & 0x01)/*true*/, F_ADC_CONV); admux[0] = ADMUX;
+    adc_start(1, !(EFF_ATT & 0x01)/*true*/, F_ADC_CONV); admux[1] = ADMUX;
+#endif //SWAP_RX_IQ
+  } else { // ANALOG, DSP
+    adc_start(0, false, F_ADC_CONV); admux[0] = ADMUX; admux[1] = ADMUX;
+  }
+  timer1_start(F_SAMP_PWM);
+  timer2_start(F_SAMP_RX);
+  TCCR1A &= ~(1 << COM1B1); digitalWrite(KEY_OUT, LOW); // disable KEY_OUT PWM
+}
+
+void set_att()
+{
+  uint8_t a = EFF_ATT;
+  if(dsp_cap == SDR){
+    noInterrupts();
+#ifdef SWAP_RX_IQ
+    adc_start(1, !(a & 0x01)/*true*/, F_ADC_CONV); admux[0] = ADMUX;
+    adc_start(0, !(a & 0x01)/*true*/, F_ADC_CONV); admux[1] = ADMUX;
+#else
+    adc_start(0, !(a & 0x01)/*true*/, F_ADC_CONV); admux[0] = ADMUX;
+    adc_start(1, !(a & 0x01)/*true*/, F_ADC_CONV); admux[1] = ADMUX;
+#endif //SWAP_RX_IQ
+    interrupts();
+  }
+  digitalWrite(RX, !(a & 0x02)); // att bit 1 ON: attenuate -20dB by disabling RX line, switching Q5 (antenna input switch) into 100k resistence
+  pinMode(AUDIO1, (a & 0x04) ? OUTPUT : INPUT); // att bit 2 ON: attenuate -40dB by terminating ADC inputs with 10R
+  pinMode(AUDIO2, (a & 0x04) ? OUTPUT : INPUT);
+}
+
+#ifdef FM_AUTO_ATT
+uint8_t auto_att_step(uint8_t a, uint16_t level, uint16_t t)  // returns new attenuator state; t = time in ms
+{
+  static uint16_t t0;
+  if(level > 7400){ t0 = t; return (a < 2) ? a + 1 : a; }                    // 5dB below clipping: attenuate immediately
+  if((!a) || (level > ((a == 2) ? 600 : 150))) t0 = t;            // signal still strong
+  if((uint16_t)(t - t0) > 500){ t0 = t; return a - 1; }           // signal weak for 0.5s: less attenuation
+  return a;
+}
+void auto_att_poll()
+{
+  if(tx) return;
+  uint8_t a = 0;
+  if(mode == FM){
+    if(fm_mute) return;  // previous change is settling
+    noInterrupts(); uint16_t level = fm_level; interrupts();
+    a = auto_att_step(auto_att, level, millis());
+  }
+  if(a != auto_att){ auto_att = a; fm_mute = 10; set_att(); }  // audio is muted for 40ms, so that switching is not audible
+}
+#endif //FM_AUTO_ATT
+
+int16_t _centiGain = 0;
+
+uint8_t txdelay = 0;
+uint8_t semi_qsk = false;
+uint32_t semi_qsk_timeout = 0;
+
+void switch_rxtx(uint8_t tx_enable){
+  TIMSK2 &= ~(1 << OCIE2A);  // disable timer compare interrupt
+  delayMicroseconds(20); // wait until potential RX interrupt is finalized
+  noInterrupts();
+#ifdef TX_DELAY
+#ifdef SEMI_QSK
+  if(!(semi_qsk_timeout))
+#endif
+    if((txdelay) && (tx_enable) && (!(tx)) && (!(practice))){  // key-up TX relay in advance before actual transmission
+      digitalWrite(RX, LOW); // TX (disable RX)
+#ifdef NTX
+      digitalWrite(NTX, LOW);  // TX (enable TX)
+#endif //NTX
+#ifdef PTX
+      digitalWrite(PTX, HIGH);  // TX (enable TX)
+#endif //PTX
+      lcd.setCursor(15, 1); lcd.print('D');  // note that this enables interrupts again.
+      interrupts();    //hack.. to allow delay()
+      delay(F_MCU / 16000000 * txdelay);
+      noInterrupts();  //end of hack
+    }
+#endif //TX_DELAY
+  tx = tx_enable;
+  if(tx_enable){  // tx
+#ifdef TX_REVERB
+    memset(rev1, 0, sizeof(rev1)); memset(rev2, 0, sizeof(rev2));  // no tail of the previous transmission
+#endif
+    _centiGain = centiGain;  // backup AGC setting
+#ifdef SEMI_QSK
+    semi_qsk_timeout = 0;
+#endif
+    switch(mode){
+      case USB:
+      case LSB: func_ptr = dsp_tx; break;
+      case CW:  func_ptr = dsp_tx_cw; break;
+      case AM:  func_ptr = dsp_tx_am; break;
+      case FM:  func_ptr = dsp_tx_fm; break;
+    }
+  } else {  // rx
+    if((mode == CW) && (!(semi_qsk_timeout))){
+#ifdef SEMI_QSK
+#ifdef KEYER
+      semi_qsk_timeout = millis() + ditTime * 8;
+#else
+      semi_qsk_timeout = millis() + 8 * 8;  // no keyer? assume dit-time of 20 WPM
+#endif //KEYER
+#endif //SEMI_QSK
+      if(semi_qsk) func_ptr = dummy; else func_ptr = sdr_rx_00;
+    } else {
+      centiGain = _centiGain;  // restore AGC setting
+#ifdef SEMI_QSK
+      semi_qsk_timeout = 0;
+#endif
+      func_ptr = sdr_rx_00;
+    }
+  }
+  if((!dsp_cap) && (!tx_enable) && vox) func_ptr = dummy; //hack: for SSB mode, disable dsp_rx during vox mode enabled as it slows down the vox loop too much!
+  interrupts();
+  if(tx_enable) ADMUX = admux[2];
+  else _init = 1;
+  rx_state = 0;
+#ifdef CW_DECODER
+  if((cwdec) && (mode == CW)){ filteredstate = tx_enable; dec2(); }
+#endif  //CW_DECODER
+
+  if(tx_enable){ // tx
+    if(practice){
+      digitalWrite(RX, LOW); // TX (disable RX)
+      lcd.setCursor(15, 1); lcd.print('P');
+      si5351.SendRegister(SI_CLK_OE, TX0RX0);
+      // Do not enable PWM (KEY_OUT), do not enble CLK2
+    } else
+    {
+      digitalWrite(RX, LOW); // TX (disable RX)
+#ifdef NTX
+      digitalWrite(NTX, LOW);  // TX (enable TX)
+#endif //NTX
+#ifdef PTX
+      digitalWrite(PTX, HIGH);  // TX (enable TX)
+#endif //PTX
+      lcd.setCursor(15, 1); lcd.print('T');
+      if(mode == CW){ si5351.freq_calc_fast(-cw_offset); si5351.SendPLLRegisterBulk(); } // for CW, TX at freq
+      else if(rx_shift()){ si5351.freq_calc_fast(0); si5351.SendPLLRegisterBulk(); }  // for others, undo RIT and low-IF shift
+      si5351.SendRegister(SI_CLK_OE, TX1RX0);
+      OCR1AL = 0x80; // make sure SIDETONE is set at 2.5V
+      if((!mox) && (mode != CW)) TCCR1A &= ~(1 << COM1A1); // disable SIDETONE, prevent interference during SSB TX
+      TCCR1A |= (1 << COM1B1);  // enable KEY_OUT PWM
+#ifdef _SERIAL
+      if(cat_active){ DDRC &= ~(1<<2); } // disable PC2, so that ADC2 can be used as mic input
+#endif
+    }
+  } else {  // rx
+#ifdef KEY_CLICK
+      if(OCR1BL != 0) {
+       for(uint16_t i = 0; i != 31; i++) {   // ramp down of amplitude: soft falling edge to prevent key clicks
+         OCR1BL = lut[pgm_read_byte_near(&ramp[i])];
+          delayMicroseconds(60);
+       }
+      }
+#endif //KEY_CLICK
+      TCCR1A |= (1 << COM1A1);  // enable SIDETONE (was disabled to prevent interference during ssb tx)
+      TCCR1A &= ~(1 << COM1B1); digitalWrite(KEY_OUT, LOW); // disable KEY_OUT PWM, prevents interference during RX
+      OCR1BL = 0; // make sure PWM (KEY_OUT) is set to 0%
+      si5351.SendRegister(SI_CLK_OE, TX0RX1);
+#ifdef SEMI_QSK
+      if((!semi_qsk_timeout) || (!semi_qsk))   // enable RX when no longer in semi-qsk phase; so RX and NTX/PTX outputs are switching only when in RX mode
+#endif //SEMI_QSK
+      {
+        digitalWrite(RX, !(EFF_ATT & 0x02)); // RX (enable RX when attenuator not on)
+#ifdef NTX
+        digitalWrite(NTX, HIGH);  // RX (disable TX)
+#endif //NTX
+#ifdef PTX
+        digitalWrite(PTX, LOW);   // TX (disable TX)
+#endif //PTX
+      }
+      si5351.freq_calc_fast(rx_shift()); si5351.SendPLLRegisterBulk();  // restore original PLL RX frequency
+#ifdef SWR_METER
+      if(swrmeter > 0) { show_banner(); lcd.print("                "); }
+#endif
+      lcd.setCursor(15, 1); lcd.print((vox) ? 'V' : 'R');
+#ifdef _SERIAL
+      if(!vox) if(cat_active){ DDRC |= (1<<2); } // enable PC2, so that ADC2 is pulled-down so that CAT TX is not disrupted via mic input
+#endif
+  }
+  OCR2A = ((F_CPU / 64) / ((tx_enable) ? F_SAMP_TX : F_SAMP_RX)) - 1;
+  TIMSK2 |= (1 << OCIE2A);  // enable timer compare interrupt TIMER2_COMPA_vect
+}
+
+uint8_t rx_ph_q = 90;
+
+#ifdef QCX
+#define CAL_IQ 1
+#ifdef CAL_IQ
+int16_t cal_iq_dummy = 0;
+// RX I/Q calibration procedure: terminate with 50 ohm, enable CW filter, adjust R27, R24, R17 subsequently to its minimum side-band rejection value in dB
+void calibrate_iq()
+{
+  smode = 1;
+  lcd.setCursor(0, 0); lcd_blanks(); lcd_blanks();
+  digitalWrite(SIG_OUT, true); // loopback on
+  si5351.freq(freq, 0, 90);  // RX in USB
+  si5351.SendRegister(SI_CLK_OE, TX1RX1);
+  float dbc;
+  si5351.freqb(freq+700); delay(100);
+  dbc = smeter();
+  si5351.freqb(freq-700); delay(100);
+  lcd.setCursor(0, 1); lcd.print("I-Q bal. 700Hz"); lcd_blanks();
+  for(; !_digitalRead(BUTTONS);){ wdt_reset(); smeter(dbc); } for(; _digitalRead(BUTTONS);) wdt_reset();
+  si5351.freqb(freq+600); delay(100);
+  dbc = smeter();
+  si5351.freqb(freq-600); delay(100);
+  lcd.setCursor(0, 1); lcd.print("Phase Lo 600Hz"); lcd_blanks();
+  for(; !_digitalRead(BUTTONS);){ wdt_reset(); smeter(dbc); } for(; _digitalRead(BUTTONS);) wdt_reset();
+  si5351.freqb(freq+800); delay(100);
+  dbc = smeter();
+  si5351.freqb(freq-800); delay(100);
+  lcd.setCursor(0, 1); lcd.print("Phase Hi 800Hz"); lcd_blanks();
+  for(; !_digitalRead(BUTTONS);){ wdt_reset(); smeter(dbc); } for(; _digitalRead(BUTTONS);) wdt_reset();
+
+  lcd.setCursor(9, 0); lcd_blanks();  // cleanup dbmeter
+  digitalWrite(SIG_OUT, false); // loopback off
+  si5351.SendRegister(SI_CLK_OE, TX0RX1);
+  change = true;  //restore original frequency setting
+}
+#endif
+#endif //QCX
