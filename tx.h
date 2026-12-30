@@ -63,6 +63,9 @@ volatile uint8_t drive = 2;   // hmm.. drive>2 impacts cpu load..why?
 // filter (2x 10k/10nF, 0.6kHz), hence the amplitude is sent early and its changes are exaggerated by 50%.
 #define TX_STEP(f)  (uint16_t)((f) * 65536 / 7812 + TX_NEG)
 
+#define magn(i, q) (abs(i) > abs(q) ? abs(i) + abs(q) / 4 : abs(q) + abs(i) / 4)  // approximation of sqrt(i*i + q*q)
+#define CARRIER_COMPLETELY_OFF_ON_LOW  1    // noise gate: switches the carrier off when the microphone signal is weak, also when transmitting with PTT
+#define TX_BIAS  48    // SSB: residual carrier, -27dB
 inline uint16_t ssb(int16_t in)  // in: microphone sample (12 bits); returns the phase step + TX_NEG, sets amp
 {
   static int16_t dc, z1, lp, i1;
@@ -70,6 +73,13 @@ inline uint16_t ssb(int16_t in)  // in: microphone sample (12 bits); returns the
   static uint8_t odd;
   int16_t x = in * 2 - (dc >> 1); dc += x >> 2;                            // high-pass 155Hz
   int16_t f = x + z1; z1 = x; f = (f >> 1) + (f >> 2) - (lp >> 1); lp = f;  // low-pass 3kHz, notch at Fs/2
+
+  // Fixed microphone gain in steps of 4..5dB, no automatic gain. It has to be here: the frequency does not depend on the level of the
+  // signal, and as the PA is never completely off, noise would be heard whatever its amplitude.
+  static const uint8_t gain[] = { 20, 36, 64, 104, 164, 65, 102, 163, 164 };
+  if((drive > 4) && (drive < 8)) f = min(max(f, -1250), 1250) << 2;
+  f = mul8(f << 2, gain[drive]);
+  f = min(max(f, -5000), 5000);           // prevents overflow; 14dB above the maximum output
 
   // Two all-pass filters with a phase difference of 90 degrees at 0.2..3.7kHz (other sideband: -39dB). Every section:
   // y[n] = a * (x[n] + y[n-2]) - x[n-2], hence even and odd samples have their own states p: input and outputs two samples ago.
@@ -80,27 +90,24 @@ inline uint16_t ssb(int16_t in)  // in: microphone sample (12 bits); returns the
   int16_t c = mul8r(b + p[5], 247) - p[4];  p[4] = b; p[5] = c;
   int16_t q = i1; i1 = c;
 
+  bool voice = mul8(magn(i, q), 17) > vox_thresh;  // noise gate
+  i += TX_BIAS;    // small carrier on the dial frequency, cannot be heard. Without voice the frequency stays there instead of following the noise
+
   uint16_t ph = 0;
   bool weak = false;
   if(i < 0){ i = -i; q = -q; ph = 32768; }
   if((i < 1024) && (abs(q) < 1024)){ i <<= 3; q <<= 3; weak = true; }      // more resolution
   _CORDIC(0, 8192); _CORDIC(1, 4836); _CORDIC(2, 2555); _CORDIC(3, 1297); _CORDIC(4, 651); _CORDIC(5, 326); _CORDIC(6, 163);
-  uint16_t _amp = mul8(i, (weak) ? 3 : 24);
+  uint16_t _amp = mul8(i, (weak) ? 5 : 39);
 
 #ifdef CARRIER_COMPLETELY_OFF_ON_LOW
-  _vox(_amp > vox_thresh);
+  _vox(voice);
 #else
-  if(vox) _vox(_amp > vox_thresh);
+  if(vox) _vox(voice);
 #endif
 
-  // Fixed microphone gain, set by TX Drive in steps of 4..5dB: no automatic gain, so the background noise does not come up in pauses
-  static const uint8_t gain[] = { 6, 11, 20, 32, 51, 81, 128, 203 };
-  uint8_t am = 255;                       // drive = 8: always maximum output
-  if(drive < 8){
-    _amp = mul8(_amp << 4, gain[drive]);
-    if(_amp > 192) _amp = 192 + min((_amp - 192) >> 2, 63);  // the loudest peaks are limited smoothly
-    am = _amp;
-  }
+  if(_amp > 192) _amp = 192 + min((_amp - 192) >> 2, 63);  // the loudest peaks are limited smoothly
+  uint8_t am = (drive == 8) ? 255 : _amp;                  // drive = 8: always maximum output
   static uint8_t am1;
   int16_t e = (((int16_t)am - am1) >> 1) + am; am1 = am;
   amp = (tx) ? lut[min(max(e, 0), 255)] : 0;
