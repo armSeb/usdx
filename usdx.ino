@@ -59,6 +59,10 @@
 #define RX_IF_FM       500   // FM carrier position in Hz (LO = freq - RX_IF_FM)
 #define RX_AC_EQ         1   // FM RX: compensates the high-pass of the ADC coupling (0.1uF into 10k||10k = 318Hz); disable when your hardware is DC-coupled
 #define SSB_FLAT_FILT    1   // Flat (0.5dB Chebyshev) SSB filters instead of the original ones that emphasize 1.5..2.5kHz
+#define TX_SSB_CORDIC    1   // SSB TX: exact phase/magnitude without 16-bit overflow on loud audio (original arctan3 overflows as soon as mic level exceeds approx. -10dBFS)
+#define TX_ALC           1   // SSB TX: automatic level control, instead of hard clipping of the envelope when mic level * TX Drive is too high
+#define ALC_LEVEL      320   // ALC threshold (255 = PA maximum): lower is cleaner, higher gives more average power (400: +1.5dB)
+#define TX_NEG_DP      -60   // SSB TX: phase steps down to -36 degrees are sent as-is instead of as +360-x degrees, reduces splatter (0 = original behaviour)
 #define CW_INTERMEDIATE  1   // CW decoder shows intermediate characters (only available for LCD and F_MCU at 20M), sequences like:  EIS[HV] EIUF EAW[JP] EARL TMO TMG[ZQ] TND[BX] TNK[YC], may be good to learn CW; a full list of possible sequences:  EISH5 EISV3 EIUF EIUU2 EAWJ1 EAWP EARL TMOO0 TMOO9 TMOO8 TMGZ7 TMGQ TNDB6 TNDX TNKY TNKC
 //#define F_XTAL  20000000   // Enable this for uSDXDuO, 20MHz SI5351 crystal
 //#define TX_CLK0_CLK1   1   // Enable this for uSDXDuO, i.e. when PA is driven by CLK0, CLK1 (not CLK2); NTX pin may be used for enabling the TX path (this is like RX pin, except that RX may also be used as attenuator)
@@ -2032,9 +2036,22 @@ inline int16_t ssb(int16_t in)
   v[15] = (ac - dc);               // hpf (dc decoupling)
 #endif //DIG_MODE
   i = v[7] * 2;  // 6dB gain for i, q  (to prevent quanitization issues in hilbert transformer and phase calculation, corrected for magnitude calc)
+#ifdef TX_SSB_CORDIC
+  { int16_t c = v[4] - v[10], d = v[6] - v[8];  // same Hilbert transform as below, re-arranged to prevent overflow
+  q = (((v[0] - v[14]) + (v[2] - v[12]) * 4) >> 5) + ((c + d) >> 2) + ((c * 5) >> 6) + d; }
+  uint16_t ph = 0;  // 65536 = 360 degrees
+  { int16_t x = i, y = q;
+    if(x < 0){ x = -x; y = -y; ph = 32768; }
+    if((x < 1024) && (abs(y) < 1024)){ x <<= 3; y <<= 3; j = 3; } else { x <<= 1; y <<= 1; j = 1; }  // more resolution
+    #define _ROT(k, a)  { int16_t t = x; if(y >= 0){ x += y >> k; y -= t >> k; ph += a; } else { x -= y >> k; y += t >> k; ph -= a; } }
+    _ROT(0, 8192); _ROT(1, 4836); _ROT(2, 2555); _ROT(3, 1297); _ROT(4, 651); _ROT(5, 326); _ROT(6, 163);
+    i = (j == 3) ? x >> 3 : x >> 1; }
+  uint16_t _amp = (i >> 2) + (i >> 4);  // compensates CORDIC gain (1.647) and -6dB gain (correction)
+#else
   q = ((v[0] - v[14]) * 2 + (v[2] - v[12]) * 8 + (v[4] - v[10]) * 21 + (v[6] - v[8]) * 16) / 64 + (v[6] - v[8]); // Hilbert transform, 40dB side-band rejection in 400..1900Hz (@4kSPS) when used in image-rejection scenario; (Hilbert transform require 5 additional bits)
 
   uint16_t _amp = magn(i / 2, q / 2);  // -6dB gain (correction)
+#endif //TX_SSB_CORDIC
 #else  // !MORE_MIC_GAIN
   //dc += (in - dc) / 2;       // fast moving average
   dc = (in + dc) / 2;        // average
@@ -2057,18 +2074,36 @@ inline int16_t ssb(int16_t in)
   //_amp = (_amp > vox_thresh) ? _amp : 0;   // vox_thresh = 4 is a good setting
   //if(!(_amp > vox_thresh)) return 0;
 
+#ifdef TX_ALC
+  static uint8_t alc = 255;   // gain = alc / 256; can only reduce the gain set by TX Drive, so does not raise background noise
+  static uint8_t alc_cnt;
+  if(drive < 8){
+    _amp = min(_amp, 0xffffU >> drive) << drive;  // prevents overflow
+    _amp = ((uint32_t)_amp * alc) >> 8;
+    if(_amp > ALC_LEVEL){ if(alc > 8) alc -= (alc >> 3) + 1; alc_cnt = 0; }       // fast attack
+    else if(++alc_cnt == 48){ alc_cnt = 0; if(alc < 255) alc += (alc >> 5) + 1; if(alc < 8) alc = 255; }  // slow decay
+  }
+#else
   _amp = _amp << (drive);
+#endif //TX_ALC
   _amp = ((_amp > 255) || (drive == 8)) ? 255 : _amp; // clip or when drive=8 use max output
   amp = (tx) ? lut[_amp] : 0;
 
   static int16_t prev_phase;
+#ifdef TX_SSB_CORDIC
+  int16_t phase = ((uint32_t)ph * _UA) >> 16;  // 0.._UA-1
+#else
   int16_t phase = arctan3(q, i);
+#endif
 
   int16_t dp = phase - prev_phase;  // phase difference and restriction
   //dp = (amp) ? dp : 0;  // dp = 0 when amp = 0
   prev_phase = phase;
+#ifdef TX_SSB_CORDIC
+  if(dp >= _UA) dp -= _UA;
+#endif
 
-  if(dp < 0) dp = dp + _UA; // make negative phase shifts positive: prevents negative frequencies and will reduce spurs on other sideband
+  if(dp < TX_NEG_DP) dp = dp + _UA; // make negative phase shifts positive: prevents negative frequencies and will reduce spurs on other sideband
 #ifdef QUAD
   if(dp >= (_UA/2)){ dp = dp - _UA/2; quad = !quad; }
 #endif
