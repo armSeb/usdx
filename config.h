@@ -170,6 +170,7 @@ extern char __bss_end;
 static int freeMemory(){ char* sp = reinterpret_cast<char*>(SP); return sp - &__bss_end; }  // see: http://www.nongnu.org/avr-libc/user-manual/malloc.html
 
 #ifdef CAT_EXT
+void serialEvent();
 volatile uint8_t cat_key = 0;
 uint8_t _digitalRead(uint8_t pin){  // reads pin or (via CAT) artificially overriden pins
   serialEvent();  // allows CAT update
@@ -188,7 +189,6 @@ uint8_t _digitalRead(uint8_t pin){  // reads pin or (via CAT) artificially overr
 #endif
 
 // Functions that are used before their definition
-void serialEvent();
 void dec2();
 void show_banner();
 void stepsize_showcursor();
@@ -196,3 +196,7 @@ void switch_rxtx(uint8_t tx_enable);
 inline int16_t sdr_rx_common_i();
 inline int16_t sdr_rx_common_q();
 void sdr_rx_00(); void sdr_rx_01(); void sdr_rx_02(); void sdr_rx_03(); void sdr_rx_04(); void sdr_rx_05(); void sdr_rx_06(); void sdr_rx_07();
+void Command_UK(char k1, char k2); void Command_UD(); void Command_UA(char en); void Command_GETFreqA(); void Command_SETFreqA(); void Command_IF();
+void Command_AI(); void Command_AG0(); void Command_XT1(); void Command_RT1(); void Command_RC(); void Command_FL0();
+void Command_GetMD(); void Command_SetMD(); void Command_AI0(); void Command_RX(); void Command_TX0(); void Command_TX1();
+void Command_TX2(); void Command_RS(); void Command_VX(char mode); void Command_ID(); void Command_PS(); void Command_PS1();
