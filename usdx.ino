@@ -59,7 +59,7 @@
 #define RX_IF_FM       500   // FM carrier position in Hz (LO = freq - RX_IF_FM)
 #define RX_AC_EQ         1   // FM RX: compensates the high-pass of the ADC coupling (0.1uF into 10k||10k = 318Hz); disable when your hardware is DC-coupled
 #define FM_OFFSET_METER  1   // FM RX: S-meter mode "Custom" shows the measured carrier position in Hz (RX_IF_FM = on frequency)
-#define FM_DEEMPH        1   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
+#define FM_DEEMPH        2   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
 #define FM_DEV        3000   // FM TX: maximum deviation in Hz (CB standard: 2000); TX Drive sets the maximum microphone gain
 #define SSB_FLAT_FILT    1   // Flat (0.5dB Chebyshev) SSB filters instead of the original ones that emphasize 1.5..2.5kHz
 #define TX_SSB_CORDIC    1   // SSB TX: exact phase/magnitude without 16-bit overflow on loud audio (original arctan3 overflows as soon as mic level exceeds approx. -10dBFS)
@@ -2889,6 +2889,9 @@ volatile int16_t fm_off = 0;       // measured carrier position, average of 256 
 inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additional bit of resolution
 {
   rx_level = (abs(i) + abs(q)) >> ((mode == AM) ? 1 : 0);  // carrier level for S-meter/squelch; average is 1.27 * magnitude, as for SSB
+  if(mode == FM){ static int32_t di, dq;  // remove DC offset of the ADC (few LSB): otherwise amplified by the equaliser below, and audible as a 500Hz tone (beat with the carrier)
+    i -= (int16_t)(di >> 10); di += i;
+    q -= (int16_t)(dq >> 10); dq += q; }
 #ifdef RX_AC_EQ
   if(mode == FM){ static int16_t si, sq;  // leaky integrators: y = x + 2*pi*318/7812 * sum(x), moves the 318Hz high-pass corner to 39Hz
     // clipped strong signals close to the LO charge the integrators beyond 16 bits, so saturate (a wrap-around gives loud noise)
@@ -2920,7 +2923,7 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
     ac -= (int16_t)(dc >> 5); dc += ac;  // remove IF and tuning offset
     static int16_t lp;
     lp += (ac - lp) >> FM_DEEMPH;  // de-emphasis
-    ac = lp >> 4;
+    ac = lp >> ((FM_DEEMPH > 1) ? 3 : 4);
   }
   return ac;
 }
