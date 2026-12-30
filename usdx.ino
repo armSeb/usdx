@@ -58,8 +58,8 @@
 #define RX_IF_AM       800   // AM carrier position in Hz (LO = freq - RX_IF_AM)
 #define RX_IF_FM       500   // FM carrier position in Hz (LO = freq - RX_IF_FM)
 #define RX_AC_EQ         1   // FM RX: compensates the high-pass of the ADC coupling (0.1uF into 10k||10k = 318Hz); disable when your hardware is DC-coupled
-#define FM_DEEMPH        1   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
-#define FM_DEV        2000   // FM TX: maximum deviation in Hz (2000 for CB); microphone sensitivity is set with TX Drive
+#define FM_DEEMPH        0   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
+#define FM_DEV        3000   // FM TX: maximum deviation in Hz (CB standard: 2000); TX Drive sets the maximum microphone gain
 #define SSB_FLAT_FILT    1   // Flat (0.5dB Chebyshev) SSB filters instead of the original ones that emphasize 1.5..2.5kHz
 #define TX_SSB_CORDIC    1   // SSB TX: exact phase/magnitude without 16-bit overflow on loud audio (original arctan3 overflows as soon as mic level exceeds approx. -10dBFS)
 #define TX_ALC           1   // SSB TX: automatic level control, instead of hard clipping of the envelope when mic level * TX Drive is too high
@@ -2233,14 +2233,17 @@ void dsp_tx_am()
 
 inline int16_t fm_mod(int16_t in)  // in: microphone sample (12 bits), returns frequency deviation in Hz
 {
-  static int16_t dc, z1, z2;
+  static int16_t dc, z1;
   dc += (in * 4 - dc) >> 3;            // remove DC (95Hz high-pass), otherwise microphone bias shifts the carrier
   in -= dc >> 2;
-  int16_t ac = in * 2 - z1; z1 = in;   // pre-emphasis: +6dB at 1kHz, +9dB at 2kHz
-  uint8_t sh = drive + 1;
-  int16_t lim = FM_DEV >> sh;
-  ac = min(max(ac, -lim), lim) << sh;  // deviation limiter
-  int16_t df = (ac + z2) / 2; z2 = ac; // low-pass, reduces harmonics of limiter
+  int16_t ac = in * 3 - z1 * 2; z1 = in; // pre-emphasis: +3dB at 300Hz, +10dB at 1kHz, +14dB at 2kHz
+  static uint8_t g = 255, cnt;         // automatic gain: full deviation on normal speech, without crushing loud speech
+  int32_t y = (int32_t)ac * g;
+  uint8_t sh = drive + 2;
+  y = (sh < 8) ? y >> (8 - sh) : y << (sh - 8);
+  int16_t df = min(max(y, -FM_DEV), FM_DEV);  // deviation limiter
+  if(df != y){ if(g > 8) g -= (g >> 4) + 1; cnt = 0; }          // fast attack (few ms)
+  else if(++cnt == 32){ cnt = 0; g = min(g + (g >> 5) + 1, 255); }  // slow release (0.4s)
   return df;
 }
 
