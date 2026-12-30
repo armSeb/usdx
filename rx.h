@@ -237,7 +237,7 @@ volatile int16_t fm_off = 0;       // measured carrier position; unit 0.477Hz, n
 volatile uint16_t fm_level = 0;    // average carrier magnitude (unattenuated by att2); about 13400 when the ADC just clips
 volatile uint8_t fm_mute = 0;      // mutes the audio for this number of blocks (4ms)
 static uint8_t fm_gain_rx = 255;   // audio gain of the limiter
-static uint16_t fm_peak;           // peak value of the audio
+static int16_t fm_lim = 1000;      // maximum audio level that does not clip at the current volume
 static uint16_t fm_mean;           // average magnitude of previous block
 static __uint24 fm_summ, fm_sumd;  // sum of magnitude, sum of deviation from average magnitude
 static uint8_t fm_cnt;
@@ -245,27 +245,26 @@ static __int24 fm_sumi, fm_sumq;   // sum of i, q
 static int16_t fm_di, fm_dq;       // DC offset of the ADC after the equaliser, times 4
 volatile uint8_t fm_open = 0;      // carrier detected (for AFC)
 
-// Carrier detector: a carrier has a constant magnitude, noise has not (average deviation about 40%).
-void __attribute__((noinline)) fm_block()  // called every 32 samples (4ms), magnitude is taken from half of these
+// Slow part of the FM detector, called every second sample; each value is updated once per 32 samples (4ms).
+// This is done in small steps: the calculation of a sample must be ready before the next one (128us), otherwise process() gets
+// interrupted by itself and mixes up the samples, which distorts the audio.
+static inline void fm_step(uint8_t step)
 {
+  static __int24 di, dq;  // low-pass, 0.25s time constant; unit 1/1024. The equaliser has a gain of 17 for DC
   static int32_t dev; static uint8_t hold;
-  static int32_t di, dq;  // low-pass, 0.25s time constant; unit 1/1024. The equaliser has a gain of 17 for DC
-  di += fm_sumi - (di >> 6); fm_sumi = 0; fm_di = (int16_t)(di >> 4) + (int16_t)(di >> 8);
-  dq += fm_sumq - (dq >> 6); fm_sumq = 0; fm_dq = (int16_t)(dq >> 4) + (int16_t)(dq >> 8);
-  uint16_t mean = fm_summ >> 4;
-  dev += ((int32_t)fm_sumd - dev) >> 3;
-  fm_summ = 0; fm_sumd = 0; fm_cnt = 16;
-  fm_open = (dev * 2 < (int32_t)mean * 11) || (mean > (6000 >> att2));  // deviation < 34% (11/32), or (almost) clipping signal
-  fm_mean = mean;
-  fm_level = (mean >= (0xffffU >> att2)) ? 0xffff : mean << att2;
-
-  // Audio limiter: strong modulation or a high volume would clip in the PWM output
-  uint16_t lim = (volume > 10) ? 1000 >> (volume - 10) : 1000;
-  uint8_t g = 255;
-  if(fm_peak > lim) g = min((lim * 32) / (fm_peak >> 3), 255);
-  if(g < fm_gain_rx) fm_gain_rx = g; else if((fm_gain_rx < 255) && !(++hold & 7)) fm_gain_rx++;  // reduces immediately, recovers slowly (0.1 in 0.8s), otherwise the level is pumping
-  fm_peak = 0;
-  if(fm_mute) fm_mute--;
+  switch(step){
+    case 2: di += fm_sumi - (di >> 6); fm_sumi = 0; break;
+    case 3: fm_di = (int16_t)(di >> 4) + (int16_t)(di >> 8); break;
+    case 4: dq += fm_sumq - (dq >> 6); fm_sumq = 0; break;
+    case 5: fm_dq = (int16_t)(dq >> 4) + (int16_t)(dq >> 8); break;
+    case 6: dev += ((int32_t)fm_sumd - dev) >> 3; fm_sumd = 0; break;
+    case 7: fm_mean = fm_summ >> 4; fm_summ = 0; break;
+    // carrier detector: a carrier has a constant magnitude, noise has not (average deviation about 40%)
+    case 8: fm_open = (dev * 2 < (int32_t)fm_mean * 11) || (fm_mean > (6000 >> att2)); break;  // deviation < 34% (11/32), or (almost) clipping signal
+    case 9: fm_level = (fm_mean >= (0xffffU >> att2)) ? 0xffff : fm_mean << att2; break;
+    case 10: fm_lim = (volume > 10) ? 1000 >> (volume - 10) : 1000; break;
+    case 11: if((fm_gain_rx < 255) && !(++hold & 7)) fm_gain_rx++; if(fm_mute) fm_mute--; break;  // recovers slowly (0.1 in 0.8s), otherwise the level is pumping
+  }
 }
 inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additional bit of resolution
 {
@@ -314,8 +313,8 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
       fm_summ += m;
       m -= fm_mean; if((int16_t)m < 0) m = -m;
       fm_sumd += m;
-      if(--fm_cnt == 0){ fm_off = o; fm_block(); }
-    }
+      fm_cnt = (fm_cnt + 1) & 15; if(!fm_cnt) fm_off = o;
+    } else fm_step(fm_cnt);
     static int16_t lp;
     lp += (ac - lp) >> FM_DEEMPH;  // de-emphasis
     static int16_t l1;
@@ -331,8 +330,8 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
       ac = l2;
     }
     ac = mul8(ac, (FM_DEEMPH > 1) ? 32 : 16);
-    uint16_t p = abs(ac); if(p > fm_peak) fm_peak = p;
     ac = (fm_mute) ? 0 : mul8(ac, fm_gain_rx);
+    if(abs(ac) > fm_lim) fm_gain_rx -= (fm_gain_rx >> 4) + 1;  // limiter: strong modulation or a high volume would clip in the PWM output
   }
   return ac;
 }
