@@ -2945,28 +2945,65 @@ volatile int16_t i, q;
 
 // AM/FM detector on the complex signal (i, q). The carrier is expected at RX_IF_AM/RX_IF_FM, hence is not affected by the AC-coupling of the ADC inputs.
 // CORDIC (vectoring) is used to obtain magnitude (AM) and phase (FM) with shifts and additions only.
-#define _CORDIC(k, a)  { int16_t t = i; if(q >= 0){ i += q >> k; q -= t >> k; ph += a; } else { i -= q >> k; q += t >> k; ph -= a; } }
+static inline __attribute__((always_inline)) int16_t mul8(int16_t x, uint8_t m)  // returns (x * m) >> 8, 9 cycles; also used as fast shift
+{
+  int16_t y;
+  asm volatile("mul %A1, %2 \n\t mov %A0, r1 \n\t mulsu %B1, %2 \n\t clr %B0 \n\t add %A0, r0 \n\t adc %B0, r1 \n\t clr r1" : "=&r" (y) : "a" (x), "a" (m) : "r0");
+  return y;
+}
+#define _SHR(x, k)  (((k) > 2) ? mul8(x, 256 >> (k)) : (x) >> (k))
+#define _CORDIC(k, a)  { int16_t t = i; if(q >= 0){ i += _SHR(q, k); q -= _SHR(t, k); ph += a; } else { i -= _SHR(q, k); q += _SHR(t, k); ph -= a; } }
 static int16_t rx_level;
 volatile uint8_t fm_treble = 3;    // FM RX treble: 0 = dark .. 4 = flat response 150..3000Hz
-volatile int16_t fm_off = 0;       // measured carrier position, average of 256 samples; unit 0.477Hz
+volatile int16_t fm_off = 0;       // measured carrier position; unit 0.477Hz
+volatile uint16_t fm_level = 0;    // average carrier magnitude (unattenuated by att2); about 13400 when the ADC just clips
+volatile uint8_t fm_mute = 0;      // mutes the audio for this number of blocks (4ms)
+static uint8_t fm_gate = 0;        // audio gain 16 (no carrier) .. 255 (carrier)
+static uint16_t fm_mean;           // average magnitude of previous block
+static __uint24 fm_summ, fm_sumd;  // sum of magnitude, sum of deviation from average magnitude
+static uint8_t fm_cnt;
+
+// Noise suppression for FM: a carrier has a constant magnitude, noise has not (average deviation about 40%).
+// So without carrier the discriminator noise is attenuated, independent of the signal strength.
+void __attribute__((noinline)) fm_block()  // called every 32 samples (4ms), magnitude is taken from half of these
+{
+  static int32_t dev; static uint8_t open;
+  uint16_t mean = fm_summ >> 4;
+  dev += ((int32_t)fm_sumd - dev) >> 3;
+  fm_summ = 0; fm_sumd = 0; fm_cnt = 16;
+  if((dev < (int32_t)mean * 5) || (mean > (6000 >> att2))) open = 1;  // deviation < 31% (5/16), or (almost) clipping signal
+  else if(dev > (int32_t)mean * 6) open = 0;                       // deviation > 37% (6/16)
+  fm_mean = mean;
+  fm_level = (mean >= (0xffffU >> att2)) ? 0xffff : mean << att2;
+  if(fm_mute){ fm_mute--; fm_gate = 0; }
+  else if(open) fm_gate = (fm_gate > 191) ? 255 : fm_gate + 64;
+  else fm_gate = (fm_gate > 48) ? fm_gate - 32 : 24;
+}
 inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additional bit of resolution
 {
   rx_level = (abs(i) + abs(q)) >> ((mode == AM) ? 1 : 0);  // carrier level for S-meter/squelch; average is 1.27 * magnitude, as for SSB
-  if(mode == FM){ static int32_t di, dq;  // remove DC offset of the ADC (few LSB): otherwise amplified by the equaliser below, and audible as a 500Hz tone (beat with the carrier)
-    i -= (int16_t)(di >> 10); di += i;
-    q -= (int16_t)(dq >> 10); dq += q; }
+  static uint8_t odd;
+  if(mode == FM){
+    static int32_t di, dq;  // remove DC offset of the ADC (few LSB): otherwise amplified by the equaliser below, and audible as a 500Hz tone (beat with the carrier)
+    i -= (int16_t)(di >> 8);
+    q -= (int16_t)(dq >> 8);
+    odd = ~odd;             // half of the samples is sufficient, saves CPU time
+    if(fm_mute){ di += (int32_t)i << 4; dq += (int32_t)q << 4; }  // settle fast when attenuator is switched
+    else if(odd) di += i; else dq += q;
 #ifdef RX_AC_EQ
-  if(mode == FM){ static int16_t si, sq;  // leaky integrators: y = x + 2*pi*318/7812 * sum(x), moves the 318Hz high-pass corner to 39Hz
+    static int16_t si, sq;  // leaky integrators: y = x + 2*pi*318/7812 * sum(x), moves the 318Hz high-pass corner to 39Hz
     // clipped strong signals close to the LO charge the integrators beyond 16 bits, so saturate (a wrap-around gives loud noise)
-    si += i - ((si + 16) >> 5); si = min(max(si, -24000), 24000); i += (si + 2) >> 2;
-    sq += q - ((sq + 16) >> 5); sq = min(max(sq, -24000), 24000); q += (sq + 2) >> 2; }
+    si += i - _SHR(si + 16, 5); si = min(max(si, -24000), 24000); i += (si + 2) >> 2;
+    sq += q - _SHR(sq + 16, 5); sq = min(max(sq, -24000), 24000); q += (sq + 2) >> 2;
 #endif
+  }
   uint16_t ph = 0;  // 65536 = 360 degrees
+  uint8_t weak = 0;
   if(mode == AM){
     i = abs(i); q = abs(q);
   } else {
     if(i < 0){ i = -i; q = -q; ph = 32768; }
-    if((i < 512) && (abs(q) < 512)){ i <<= 3; q <<= 3; }  // preserve phase resolution on weak signals
+    if((i < 512) && (abs(q) < 512)){ i <<= 3; q <<= 3; weak = 1; }  // preserve phase resolution on weak signals
   }
   _CORDIC(0, 8192); _CORDIC(1, 4836); _CORDIC(2, 2555); _CORDIC(3, 1297);
   static int32_t dc;
@@ -2979,16 +3016,31 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
     static uint16_t ph1;
     ac = (int16_t)(ph - ph1) >> 2;  // frequency = phase difference
     ph1 = ph;
-#ifdef FM_OFFSET_METER
-    static int32_t sum; static uint8_t n;
-    sum += ac; if(++n == 0){ fm_off = sum >> 8; sum = 0; }
-#endif
-    ac -= (int16_t)(dc >> 5); dc += ac;  // remove IF and tuning offset
+    static int32_t fdc;
+    int16_t o = fdc >> 8;
+    ac -= o; fdc += ac;  // remove IF and tuning offset (5Hz high-pass)
+    if(odd){
+      uint16_t m = i; if(weak) m >>= 3;  // = 1.64 * magnitude
+      fm_summ += m;
+      m -= fm_mean; if((int16_t)m < 0) m = -m;
+      fm_sumd += m;
+      if(--fm_cnt == 0){ fm_off = o; fm_block(); }
+    }
     static int16_t lp;
     lp += (ac - lp) >> FM_DEEMPH;  // de-emphasis
     static int16_t l1;
-    ac = (lp + ((int32_t)(lp - l1) * fm_treble >> 2)) >> ((FM_DEEMPH > 1) ? 3 : 4);  // treble lift (maximum +7dB at 2kHz, +9dB at 3kHz), compensates the loss in the output filter
-    l1 = lp;
+    int16_t d = lp - l1; l1 = lp;
+    ac = lp;                       // treble lift (maximum +7dB at 2kHz, +9dB at 3kHz), compensates the loss in the output filter
+    uint8_t tr = fm_treble;
+    if(tr & 4) ac += d;
+    if(tr & 2) ac += d >> 1;
+    if(tr & 1) ac += d >> 2;
+    if(filt){                      // FM has no CPU time left for the IIR filters: first order low-pass instead
+      static int16_t l2;
+      l2 += (ac - l2) >> ((filt > 2) ? 2 : 1);
+      ac = l2;
+    }
+    ac = mul8(mul8(ac, (FM_DEEMPH > 1) ? 32 : 16), fm_gate);
   }
   return ac;
 }
@@ -3001,7 +3053,7 @@ inline int16_t slow_dsp(int16_t ac)
 
   // With AGC, volume is applied after NR and filter, otherwise these would operate on 6..7 bits only (rounding noise).
   uint8_t sr = 3;  // headroom for NR/filter
-  if(mode == FM) { ; } else  // constant level, no AGC needed
+  if(mode == FM) { sr = 4; } else  // +6dB, constant level, no AGC needed
 #ifdef FAST_AGC
   if(agc == 2) {
     ac = process_agc(ac) >> 3;
@@ -3018,11 +3070,11 @@ inline int16_t slow_dsp(int16_t ac)
     else
       ac = ac << (volume-13);
   }
-  if(filt || (mode != FM)) ac = min(max(ac, -290), 290);  // filter stages have a worst-case gain of 3.5 and wrap around above 1023
+  if(mode != FM) ac = min(max(ac, -290), 290);  // filter stages have a worst-case gain of 3.5 and wrap around above 1023
   if(nr) ac = process_nr(ac);
 
 //  if(filt) ac = filt_var(ac) << 2;
-  if(filt) ac = filt_var(ac);
+  if(filt && (mode != FM)) ac = filt_var(ac);
   // from here the audio has 2 additional bits of resolution, these are used by the noise-shaper in the output stage
   if(agc || mode == FM){
     int8_t sh = 14 - sr - volume;
@@ -3040,7 +3092,7 @@ inline int16_t slow_dsp(int16_t ac)
     }
   }*/
 #ifdef CW_DECODER
-  if(!(absavg256cnt % 64)){ _amp32 = amp32; amp32 = 0; } else amp32 += abs(ac) >> 2;
+  if(mode == CW) if(!(absavg256cnt % 64)){ _amp32 = amp32; amp32 = 0; } else amp32 += abs(ac) >> 2;
 #endif  //CW_DECODER
   //if(!(absavg256cnt--)){ _absavg256 = absavg256; absavg256 = 0; } else absavg256 += abs(ac);  //hack
   
@@ -3898,21 +3950,23 @@ uint8_t smode = 1;
 uint32_t max_absavg256 = 0;
 int16_t dbm;
 
-static int16_t smeter_cnt = 0;
+static uint32_t smeter_t = 0;
 uint8_t squelch_level = 0;
 
+int16_t calc_dbm(uint32_t avg)
+{
+  // SDR: rmsV = ADC value * AREF / [ADC DR * processing gain * receiver gain * "RMS compensation"]    = -98.8dB  1 rx gain stage
+  const float k = (dsp_cap == SDR) ? (256.0 * 1024.0 * (float)R * 8.0 * 500.0 * 1.414 / (0.707 * 1.1)) : (256.0 * 1024.0 * (float)R * 2.0 * 100.0 * 120.0 / (1.750 * 5.0));
+  return (int16_t)(20 * log10((float)avg * (1 << att2) / k)) + 13 + ((auto_att == 0) ? 0 : (auto_att == 1) ? 20 : 33);  // from rmsV to dBm at 50R
+}
 int16_t smeter(int16_t ref = 0)
 {
   noInterrupts(); uint32_t avg = _absavg256; interrupts();  // atomic read, value is updated by RX interrupt
   max_absavg256 = max(avg, max_absavg256); // peak
 
-  if((smode || squelch_level) && ((++smeter_cnt % 2048) == 0)){   // slowed down display slightly
-    float rms = (float)max_absavg256 * (float)(1 << att2);
-    if(dsp_cap == SDR) rms /= (256.0 * 1024.0 * (float)R * 8.0 * 500.0 * 1.414 / (0.707 * 1.1));   // = -98.8dB  1 rx gain stage: rmsV = ADC value * AREF / [ADC DR * processing gain * receiver gain * "RMS compensation"]
-    else               rms /= (256.0 * 1024.0 * (float)R * 2.0 * 100.0 * 120.0 / (1.750 * 5.0));   // = -94.6dB
-    dbm = 10 * log10((rms * rms) / 50) + 30 - ref; //from rmsV to dBm at 50R
-    dbm += (auto_att == 0) ? 0 : (auto_att == 1) ? 20 : 33;
-
+  if(smode && ((uint32_t)(millis() - smeter_t) > 150)){   // slowed down display slightly
+    smeter_t = millis();
+    dbm = calc_dbm(max_absavg256) - ref;
     lcd.noCursor(); 
     if(smode == 1){ // dBm meter
       lcd.setCursor(9, 0); lcd.print((int16_t)dbm); lcd.print(F("dBm "));
@@ -3963,13 +4017,17 @@ int16_t smeter(int16_t ref = 0)
   return dbm;
 }
 
-void process_squelch() {
-  if (squelch_level > 0) {
-    // Relies on s-meter function to decide if the squelch should be opened or not
-    uint8_t s = (dbm < -63) ? ((dbm - -127) / 6) : (((uint8_t)(dbm - -73)) / 10) * 10; 
-    if (s >= squelch_level) squelch_open = true;
-    else squelch_open = false; 
-  } else squelch_open = true; 
+void process_squelch() {  // every 33ms: opens immediately, closes after a short hang time
+  static uint32_t t; static uint8_t hang;
+  if(!squelch_level){ squelch_open = true; return; }
+  if((uint32_t)(millis() - t) < 33) return;
+  t = millis();
+  noInterrupts(); uint32_t avg = _absavg256; interrupts();
+  int16_t d = calc_dbm(avg + 1);
+  uint8_t s = (d < -127) ? 0 : (d < -63) ? ((d + 127) / 6) : 10;
+  if(s >= squelch_level){ squelch_open = true; hang = (mode >= FM) ? 4 : 30; }  // AM, FM: carrier; SSB, CW: do not close between words
+  else if(hang) hang--;
+  else squelch_open = false;
 }
 
 // LO shift during RX with respect to dial frequency: RIT and low-IF for AM/FM
@@ -4029,23 +4087,24 @@ void set_att()
 }
 
 #ifdef FM_AUTO_ATT
-// average level (|i| + |q|) of a carrier that just clips the ADC is about 8700 >> att2
-uint8_t auto_att_step(uint8_t a, uint16_t level)  // called every 80ms, returns new attenuator state
+uint8_t auto_att_step(uint8_t a, uint16_t level, uint16_t t)  // returns new attenuator state; t = time in ms
 {
-  static uint8_t cnt;
-  if(level > 4800){ cnt = 0; return (a < 2) ? a + 1 : a; }        // 5dB below clipping: attenuate immediately
-  if(a && (level < ((a == 2) ? 400 : 100))){ if(++cnt < 12) return a; a--; }  // signal weak for 1s: less attenuation
-  cnt = 0;
+  static uint16_t t0;
+  if(level > 7400){ t0 = t; return (a < 2) ? a + 1 : a; }                    // 5dB below clipping: attenuate immediately
+  if((!a) || (level > ((a == 2) ? 600 : 150))) t0 = t;            // signal still strong
+  if((uint16_t)(t - t0) > 500){ t0 = t; return a - 1; }           // signal weak for 0.5s: less attenuation
   return a;
 }
 void auto_att_poll()
 {
-  static uint32_t t;
-  if(tx || ((uint32_t)(millis() - t) < 80)) return;
-  t = millis();
-  noInterrupts(); uint32_t avg = _absavg256; interrupts();
-  uint8_t a = (mode == FM) ? auto_att_step(auto_att, min((avg >> 8) << att2, 65535)) : 0;
-  if(a != auto_att){ auto_att = a; set_att(); }
+  if(tx) return;
+  uint8_t a = 0;
+  if(mode == FM){
+    if(fm_mute) return;  // previous change is settling
+    noInterrupts(); uint16_t level = fm_level; interrupts();
+    a = auto_att_step(auto_att, level, millis());
+  }
+  if(a != auto_att){ auto_att = a; fm_mute = 10; set_att(); }  // audio is muted for 40ms, so that switching is not audible
 }
 #endif //FM_AUTO_ATT
 
