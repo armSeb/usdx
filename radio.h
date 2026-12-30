@@ -203,7 +203,7 @@ void switch_rxtx(uint8_t tx_enable){
       }
       si5351.freq_calc_fast(rx_shift()); si5351.SendPLLRegisterBulk();  // restore original PLL RX frequency
 #ifdef SWR_METER
-      if(swrmeter > 0) { show_banner(); lcd.print("                "); }
+      if(swrmeter > 0) { show_banner(); lcd.print(F("                ")); }
 #endif
       lcd.setCursor(15, 1); lcd.print((vox) ? 'V' : 'R');
 #ifdef _SERIAL
@@ -232,17 +232,17 @@ void calibrate_iq()
   si5351.freqb(freq+700); delay(100);
   dbc = smeter();
   si5351.freqb(freq-700); delay(100);
-  lcd.setCursor(0, 1); lcd.print("I-Q bal. 700Hz"); lcd_blanks();
+  lcd.setCursor(0, 1); lcd.print(F("I-Q bal. 700Hz")); lcd_blanks();
   for(; !_digitalRead(BUTTONS);){ wdt_reset(); smeter(dbc); } for(; _digitalRead(BUTTONS);) wdt_reset();
   si5351.freqb(freq+600); delay(100);
   dbc = smeter();
   si5351.freqb(freq-600); delay(100);
-  lcd.setCursor(0, 1); lcd.print("Phase Lo 600Hz"); lcd_blanks();
+  lcd.setCursor(0, 1); lcd.print(F("Phase Lo 600Hz")); lcd_blanks();
   for(; !_digitalRead(BUTTONS);){ wdt_reset(); smeter(dbc); } for(; _digitalRead(BUTTONS);) wdt_reset();
   si5351.freqb(freq+800); delay(100);
   dbc = smeter();
   si5351.freqb(freq-800); delay(100);
-  lcd.setCursor(0, 1); lcd.print("Phase Hi 800Hz"); lcd_blanks();
+  lcd.setCursor(0, 1); lcd.print(F("Phase Hi 800Hz")); lcd_blanks();
   for(; !_digitalRead(BUTTONS);){ wdt_reset(); smeter(dbc); } for(; _digitalRead(BUTTONS);) wdt_reset();
 
   lcd.setCursor(9, 0); lcd_blanks();  // cleanup dbmeter

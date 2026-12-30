@@ -172,21 +172,21 @@ int16_t smeter(int16_t ref = 0)
 #ifdef S_CUSTOM
     if(smode == 6){ // s_custom (currently AGC value)
 #ifdef FM_OFFSET_METER
-      if(mode == FM){ noInterrupts(); int16_t off = fm_off; interrupts(); lcd.setCursor(11, 0); lcd.print(off / 2); lcd.print("   "); lcd.setCursor(15, 0); lcd.print(auto_att); } else  // carrier position in Hz
+      if(mode == FM){ noInterrupts(); int16_t off = fm_off; interrupts(); lcd.setCursor(11, 0); lcd.print(off / 2); lcd.print(F("   ")); lcd.setCursor(15, 0); lcd.print(auto_att); } else  // carrier position in Hz
 #endif
-      { lcd.setCursor(12, 0); lcd.print((int16_t)centiGain); lcd.print("  "); }
+      { lcd.setCursor(12, 0); lcd.print((int16_t)centiGain); lcd.print(F("  ")); }
     }
 #endif
 #ifdef CW_DECODER
     if(smode == 4){ // wpm-indicator
-      lcd.setCursor(14, 0); if(mode == CW) lcd.print(wpm); lcd.print("  ");
+      lcd.setCursor(14, 0); if(mode == CW) lcd.print(wpm); lcd.print(F("  "));
     }
 #endif  //CW_DECODER
 #ifdef VSS_METER
     if(smode == 5){ // Supply-voltage indicator; add resistor of value R_VSS (see below) between 12V supply input and pin 26 (PC3)   Contribution by Jeff WB4LCG: https://groups.io/g/ucx/message/4470
 #define R_VSS   92 // for 1000kOhm from VSS to PC3 (and 10kOhm to GND). Correct this value until VSS is matching
       uint8_t vss10 = (uint32_t)analogSafeRead(BUTTONS, false) * (R_VSS + 10) * 50 / (10 * 1024);  // use for a 5V ADC range VSS measurement (use for 100k value of R_VSS)
-      lcd.setCursor(10, 0); lcd.print(vss10/10); lcd.print('.'); lcd.print(vss10%10); lcd.print("V ");
+      lcd.setCursor(10, 0); lcd.print(vss10/10); lcd.print('.'); lcd.print(vss10%10); lcd.print(F("V "));
     }
 #endif //VSS_METER
 #ifdef CLOCK
@@ -195,7 +195,7 @@ int16_t smeter(int16_t ref = 0)
       uint8_t h = (_s / 3600) % 24;
       uint8_t m = (_s / 60) % 60;
       uint8_t s = (_s) % 60;
-      lcd.setCursor(8, 0); lcd.print(h / 10); lcd.print(h % 10); lcd.print(':'); lcd.print(m / 10); lcd.print(m % 10); lcd.print(':'); lcd.print(s / 10); lcd.print(s % 10); lcd.print("  ");
+      lcd.setCursor(8, 0); lcd.print(h / 10); lcd.print(h % 10); lcd.print(':'); lcd.print(m / 10); lcd.print(m % 10); lcd.print(':'); lcd.print(s / 10); lcd.print(s % 10); lcd.print(F("  "));
     }
 #endif //CLOCK
     stepsize_showcursor();
@@ -216,3 +216,46 @@ void process_squelch() {  // every 33ms: opens immediately, closes after a short
   else if(hang) hang--;
   else squelch_open = false;
 }
+
+#ifdef SWR_METER
+void readSWR()
+// reads FWD / REF values from A6 and A7 and computes SWR
+// credit Duwayne, KV4QB
+{
+  float v_FWD = 0;
+  float v_REF = 0;
+  for (int i = 0; i <= 7; i++) {
+    v_FWD = v_FWD + (ref_V / 1023) * (int) analogRead(PIN_FWD);
+    v_REF = v_REF + (ref_V / 1023) * (int) analogRead(PIN_REF);
+    delay(5);
+  }
+  v_FWD = v_FWD / 8;
+  v_REF = v_REF / 8;
+
+  float p_FWD = sq(v_FWD);
+  float p_REV = sq(v_REF);
+
+  float vRatio = v_REF / v_FWD;
+  float VSWR = (1 + vRatio) / (1 - vRatio);
+
+  if ((VSWR > 9.99) || (VSWR < 1) )VSWR = 9.99;
+
+  if (p_FWD != FWD || VSWR != SWR) {
+      lcd.noCursor();
+      lcd.setCursor(0,0);
+      switch(swrmeter) {
+        case 1:
+          lcd.print(F(" ")); lcd.print(floor(100*p_FWD)/100); lcd.print(F("W  SWR:")); lcd.print(floor(100*VSWR)/100);
+          break;
+        case 2:
+          lcd.print(F(" F:")); lcd.print(floor(100*p_FWD)/100); lcd.print(F("W R:")); lcd.print(floor(100*p_REV)/100); lcd.print(F("W"));
+          break;
+        case 3:
+          lcd.print(F(" F:")); lcd.print(floor(100*v_FWD)/100); lcd.print(F("V R:")); lcd.print(floor(100*v_REF)/100); lcd.print(F("V"));
+          break;
+      }
+    FWD = p_FWD;
+    SWR = VSWR;
+  }
+}
+#endif

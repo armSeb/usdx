@@ -14,6 +14,33 @@ pe1nnz@amsat.org
 
 ![](top.png)
 
+## Source files
+`usdx.ino` contains `setup()` and `loop()`; each part of the firmware has its own file:
+
+| File | Contents |
+|---|---|
+| `config.h` | Configuration: features, hardware variant and pins |
+| `keyer.h` | CW keyer: paddle state and timing |
+| `display.h` | LCD/OLED drivers |
+| `encoder.h` | Rotary encoder |
+| `si5351.h` | I2C bus and SI5351 synthesizer |
+| `lpf.h` | Low-pass filter bank switching (relays on I2C port expanders) |
+| `tx.h` | Transmitter DSP: SSB, AM, FM, CW, reverb and roger beep |
+| `cw.h` | CW messages and CW decoder |
+| `rx.h` | Receiver DSP: AGC, noise reduction, filters, AM/FM detector, SDR sampling |
+| `adc_timer.h` | ADC and timer setup |
+| `meter.h` | LCD symbols, analog readings, S-meter and squelch |
+| `radio.h` | RX/TX switching, attenuator and power-down |
+| `menu.h` | Bands, tuning steps, display of frequency, menu and settings in EEPROM |
+| `menu_edit.h` | Use of the menu with the encoder, effect of a changed value |
+| `buttons.h` | Push buttons and their actions |
+| `transmit.h` | VOX, CW keyer, PTT |
+| `pins.h` | Pin setup |
+| `cat.h` | CAT interface (TS-480 commands) |
+| `diagnostics.h` | Error message and start-up checks |
+
+Options and pins are set in `config.h`. The Arduino IDE shows the files as tabs; PlatformIO builds them with `pio run`.
+
 ## List of features:
 - **[Simple, fun and versatile] QRP SSB HF transceiver** with embedded **DSP and SDR functions**;
 - **[EER Class-E]** driven SSB transmit-stage
