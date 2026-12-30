@@ -223,14 +223,6 @@ volatile int16_t i, q;
 
 // AM/FM detector on the complex signal (i, q). The carrier is expected at RX_IF_AM/RX_IF_FM, hence is not affected by the AC-coupling of the ADC inputs.
 // CORDIC (vectoring) is used to obtain magnitude (AM) and phase (FM) with shifts and additions only.
-static inline __attribute__((always_inline)) int16_t mul8(int16_t x, uint8_t m)  // returns (x * m) >> 8, 9 cycles; also used as fast shift
-{
-  int16_t y;
-  asm volatile("mul %A1, %2 \n\t mov %A0, r1 \n\t mulsu %B1, %2 \n\t clr %B0 \n\t add %A0, r0 \n\t adc %B0, r1 \n\t clr r1" : "=&r" (y) : "a" (x), "a" (m) : "r0");
-  return y;
-}
-#define _SHR(x, k)  (((k) > 2) ? mul8(x, 256 >> (k)) : (x) >> (k))
-#define _CORDIC(k, a)  { int16_t t = i; if(q >= 0){ i += _SHR(q, k); q -= _SHR(t, k); ph += a; } else { i -= _SHR(q, k); q += _SHR(t, k); ph -= a; } }
 static int16_t rx_level;
 volatile uint8_t fm_treble = 3;    // FM RX treble: 0 = dark .. 4 = flat after the detector, 5..7 = lifted to compensate the output filter
 volatile int16_t fm_off = 0;       // measured carrier position; unit 0.477Hz, negative when above the LO

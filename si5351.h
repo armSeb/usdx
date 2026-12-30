@@ -1,6 +1,8 @@
 // I2C bus and SI5351 synthesizer
 #pragma once
 
+#define TX_NEG  19661  // SSB transmitter: phase steps between -108 and +252 degrees are used (audio -2.3..+5.5kHz); 65536 = 360 degrees
+
 // I2C communication starts with a START condition, multiple single byte-transfers (MSB first) followed by an ACK/NACK and stops with a STOP condition;
 // during data-transfer SDA may only change when SCL is LOW, during a START/STOP condition SCL is HIGH and SDA goes DOWN for a START and UP for a STOP.
 // https://www.ti.com/lit/an/slva704/slva704.pdf
@@ -119,7 +121,6 @@ I2C i2c;
 class SI5351 {
 public:
   volatile int32_t _fout;
-  volatile uint8_t _div;  // note: uint8_t asserts fout > 3.5MHz with R_DIV=1
   volatile uint16_t _msa128min512;
   volatile uint32_t _msb128;
   volatile uint8_t pll_regs[8];
@@ -144,6 +145,19 @@ public:
     pll_regs[5] = ((_MSC&0xF0000)>>(16-4))/*|BB2(msp2)*/; // top nibble MUST be same as top nibble of _MSC !  assuming that BB2(msp2) is always 0 -> so reg is constant
     pll_regs[6] = BB1(msp2);
     pll_regs[7] = BB0(msp2);
+  }
+
+  volatile uint16_t _dp_mul;  // PLL steps per phase step (65536 = 360 degrees per TX sample), 4096 times enlarged
+  inline void FAST phase_calc_fast(uint16_t dp, bool lsb)  // same as freq_calc_fast(), for a phase step + TX_NEG of the SSB transmitter
+  {
+    int32_t d = ((uint32_t)dp * _dp_mul - (uint32_t)TX_NEG * _dp_mul);
+    d >>= 12;
+    if(lsb) d = -d;
+    uint32_t msb128 = _msb128 + d;
+    uint16_t msp1 = _msa128min512 + (uint16_t)(msb128 >> 16);
+    pll_regs[4] = BB0(msp1);
+    pll_regs[6] = BB1((uint16_t)msb128);
+    pll_regs[7] = BB0((uint16_t)msb128);
   }
 
   inline void SendPLLRegisterBulk(){
@@ -219,10 +233,10 @@ public:
       oe(0b00000011);  // output enable CLK0, CLK1
 
       _fout = fout;  // cache
-      _div = d;
       _msa128min512 = fvcoa / fxtal * 128 - 512;
       _msb128=((uint64_t)(fvcoa % fxtal)*_MSC*128) / fxtal;
       _df_mul = ((uint64_t)d * _MSC * 128 * 1024) / fxtal;
+      _dp_mul = ((uint64_t)d * 128 * 4096 * 7812) / fxtal;
   }
 
   void freqb(uint32_t fout){  // Set a CLK2 to fout Hz (on PLLB)

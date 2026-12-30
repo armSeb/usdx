@@ -228,7 +228,7 @@ void switch_rxtx(uint8_t tx_enable){
       if(!vox) if(cat_active){ DDRC |= (1<<2); } // enable PC2, so that ADC2 is pulled-down so that CAT TX is not disrupted via mic input
 #endif
   }
-  OCR2A = ((F_CPU / 64) / ((!tx_enable) ? F_SAMP_RX : (mode >= FM) ? F_SAMP_TX_FM : (mode == CW) ? F_SAMP_TX_CW : F_SAMP_TX)) - 1;
+  OCR2A = ((F_CPU / 64) / ((!tx_enable) ? F_SAMP_RX : (mode == CW) ? F_SAMP_TX_CW : F_SAMP_TX)) - 1;
   TIMSK2 |= (1 << OCIE2A);  // enable timer compare interrupt TIMER2_COMPA_vect
 }
 

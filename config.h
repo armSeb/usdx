@@ -63,7 +63,6 @@
 #define ROGER_BEEP       1   // SSB/AM/FM TX: two-tone beep when PTT is released, menu "Roger Beep"
 #define TX_REVERB        1   // SSB/AM/FM TX: small reverb on the microphone, menu "Reverb" 0 (off) .. 4; uses 0.3kB RAM
 #define ALC_LEVEL      320   // ALC threshold (255 = PA maximum): lower is cleaner, higher gives more average power (400: +1.5dB)
-#define TX_NEG_DP      -60   // SSB TX: phase steps down to -36 degrees are sent as-is instead of as +360-x degrees, reduces splatter (0 = original behaviour)
 #define CW_INTERMEDIATE  1   // CW decoder shows intermediate characters (only available for LCD and F_MCU at 20M), sequences like:  EIS[HV] EIUF EAW[JP] EARL TMO TMG[ZQ] TND[BX] TNK[YC], may be good to learn CW; a full list of possible sequences:  EISH5 EISV3 EIUF EIUU2 EAWJ1 EAWP EARL TMOO0 TMOO9 TMOO8 TMGZ7 TMGQ TNDB6 TNDX TNKY TNKC
 //#define F_XTAL  20000000   // Enable this for uSDXDuO, 20MHz SI5351 crystal
 //#define TX_CLK0_CLK1   1   // Enable this for uSDXDuO, i.e. when PA is driven by CLK0, CLK1 (not CLK2); NTX pin may be used for enabling the TX path (this is like RX pin, except that RX may also be used as attenuator)

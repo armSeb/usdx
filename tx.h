@@ -35,51 +35,57 @@ inline void _vox(bool trigger)
   }
 }
 
-// The faster the microphone is sampled, the less high notes fold back as false ("metallic") tones. SSB is limited by the CPU (about 85% load).
-#define F_SAMP_TX_CW 4800   // sidetone only
-#define F_SAMP_TX_FM 7800   // FM and AM: 7812Hz in practice
-#define F_SAMP_TX 6000 //4810 //4805 // 4402 // (Design) ADC sample-rate; is best a multiple of _UA and fits exactly in OCR2A = ((F_CPU / 64) / F_SAMP_TX) - 1 , should not exceed CPU utilization
-#if(F_MCU != 20000000)
-const int16_t _F_SAMP_TX = (F_MCU * (int64_t)F_SAMP_TX / 20000000);  // Actual ADC sample-rate; used for phase calculations
-#else
-#define _F_SAMP_TX  F_SAMP_TX
-#endif
-#define _UA  600 //=(_FSAMP_TX)/10 //(_F_SAMP_TX)      //360  // unit angle; integer representation of one full circle turn or 2pi radials or 360 degrees, should be a integer divider of F_SAMP_TX and maximized to have higest precision
-#define MAX_DP  ((filt == 0) ? _UA : (filt == 3) ? _UA/4 : _UA/2)     //(_UA/2) // the occupied SSB bandwidth can be further reduced by restricting the maximum phase change (set MAX_DP to _UA/2).
-#define CARRIER_COMPLETELY_OFF_ON_LOW  1    // disable oscillator on low amplitudes, to prevent potential unwanted biasing/leakage through PA circuit
+static inline __attribute__((always_inline)) int16_t mul8(int16_t x, uint8_t m)  // returns (x * m) >> 8, 9 cycles; also used as fast shift
+{
+  int16_t y;
+  asm volatile("mul %A1, %2 \n\t mov %A0, r1 \n\t mulsu %B1, %2 \n\t clr %B0 \n\t add %A0, r0 \n\t adc %B0, r1 \n\t clr r1" : "=&r" (y) : "a" (x), "a" (m) : "r0");
+  return y;
+}
+static inline __attribute__((always_inline)) int16_t mul8r(int16_t x, uint8_t m)  // same, rounded
+{
+  int16_t y;
+  asm volatile("mul %A1, %2 \n\t lsl r0 \n\t mov %A0, r1 \n\t clr %B0 \n\t adc %A0, %B0 \n\t mulsu %B1, %2 \n\t add %A0, r0 \n\t adc %B0, r1 \n\t clr r1" : "=&r" (y) : "a" (x), "a" (m) : "r0");
+  return y;
+}
+#define _SHR(x, k)  (((k) > 2) ? mul8(x, 256 >> (k)) : (x) >> (k))
+#define _CORDIC(k, a)  { int16_t t = i; if(q >= 0){ i += _SHR(q, k); q -= _SHR(t, k); ph += a; } else { i -= _SHR(q, k); q += _SHR(t, k); ph -= a; } }
 
-#define magn(i, q) (abs(i) > abs(q) ? abs(i) + abs(q) / 4 : abs(q) + abs(i) / 4) // approximation of: magnitude = sqrt(i*i + q*q); error 0.95dB
+// The faster the microphone is sampled, the less high notes fold back as false ("metallic") tones.
+#define F_SAMP_TX_CW 4800   // sidetone only
+#define F_SAMP_TX 7800      // SSB, FM and AM: 7812.5Hz in practice
 
 uint8_t lut[256];
 volatile uint8_t amp;
 volatile uint8_t vox_thresh = (1 << 2);
 volatile uint8_t drive = 2;   // hmm.. drive>2 impacts cpu load..why?
 
-inline int16_t ssb(int16_t in)
-{
-  static int16_t dc, z1;
+// SSB is sent as a polar signal: the amplitude goes to the PA bias (PWM) and the frequency to the SI5351. The PA bias passes a slow
+// filter (2x 10k/10nF, 0.6kHz), hence the amplitude is sent early and its changes are exaggerated by 50%.
+#define TX_STEP(f)  (uint16_t)((f) * 65536 / 7812 + TX_NEG)
 
-  int16_t i, q;
-  uint8_t j;
-  static int16_t v[16];
-  #define _SH(k) v[k] = v[k + 1];
-  _SH(0) _SH(1) _SH(2) _SH(3) _SH(4) _SH(5) _SH(6) _SH(7) _SH(8) _SH(9) _SH(10) _SH(11) _SH(12) _SH(13) _SH(14)  // unrolled to save CPU time
-  int16_t ac = in * 2;             //   6dB gain (justified since lpf/hpf is losing -3dB)
-  ac = ac + z1;                    // lpf
-  z1 = (in - (2) * z1) / (2 + 1);  // lpf: notch at Fs/2 (alias rejecting)
-  dc = (ac + (2) * dc) / (2 + 1);  // hpf: slow average
-  v[15] = (ac - dc);               // hpf (dc decoupling)
-  i = v[7] * 2;  // 6dB gain for i, q  (to prevent quanitization issues in hilbert transformer and phase calculation, corrected for magnitude calc)
-  { int16_t c = v[4] - v[10], d = v[6] - v[8];  // same Hilbert transform as below, re-arranged to prevent overflow
-  q = (((v[0] - v[14]) + (v[2] - v[12]) * 4) >> 5) + ((c + d) >> 2) + ((c * 5) >> 6) + d; }
-  uint16_t ph = 0;  // 65536 = 360 degrees
-  { int16_t x = i, y = q;
-    if(x < 0){ x = -x; y = -y; ph = 32768; }
-    if((x < 1024) && (abs(y) < 1024)){ x <<= 3; y <<= 3; j = 3; } else { x <<= 1; y <<= 1; j = 1; }  // more resolution
-    #define _ROT(k, a)  { int16_t t = x; if(y >= 0){ x += y >> k; y -= t >> k; ph += a; } else { x -= y >> k; y += t >> k; ph -= a; } }
-    _ROT(0, 8192); _ROT(1, 4836); _ROT(2, 2555); _ROT(3, 1297); _ROT(4, 651); _ROT(5, 326); _ROT(6, 163);
-    i = (j == 3) ? x >> 3 : x >> 1; }
-  uint16_t _amp = (i >> 2) + (i >> 4);  // compensates CORDIC gain (1.647) and -6dB gain (correction)
+inline uint16_t ssb(int16_t in)  // in: microphone sample (12 bits); returns the phase step + TX_NEG, sets amp
+{
+  static int16_t dc, z1, lp, i1;
+  static int16_t s[2][6];
+  static uint8_t odd;
+  int16_t x = in * 2 - (dc >> 1); dc += x >> 2;                            // high-pass 155Hz
+  int16_t f = x + z1; z1 = x; f = (f >> 1) + (f >> 2) - (lp >> 1); lp = f;  // low-pass 3kHz, notch at Fs/2
+
+  // Two all-pass filters with a phase difference of 90 degrees at 0.2..3.7kHz (other sideband: -39dB). Every section:
+  // y[n] = a * (x[n] + y[n-2]) - x[n-2], hence even and odd samples have their own states p: input and outputs two samples ago.
+  int16_t* p = s[odd ^= 1];
+  int16_t a = mul8r(f + p[1], 42) - p[0];   p[0] = f;
+  int16_t i = mul8r(a + p[2], 206) - p[1];  p[1] = a; p[2] = i;
+  int16_t b = mul8r(f + p[4], 128) - p[3];  p[3] = f;
+  int16_t c = mul8r(b + p[5], 247) - p[4];  p[4] = b; p[5] = c;
+  int16_t q = i1; i1 = c;
+
+  uint16_t ph = 0;
+  bool weak = false;
+  if(i < 0){ i = -i; q = -q; ph = 32768; }
+  if((i < 1024) && (abs(q) < 1024)){ i <<= 3; q <<= 3; weak = true; }      // more resolution
+  _CORDIC(0, 8192); _CORDIC(1, 4836); _CORDIC(2, 2555); _CORDIC(3, 1297); _CORDIC(4, 651); _CORDIC(5, 326); _CORDIC(6, 163);
+  uint16_t _amp = mul8(i, (weak) ? 3 : 24);
 
 #ifdef CARRIER_COMPLETELY_OFF_ON_LOW
   _vox(_amp > vox_thresh);
@@ -90,31 +96,24 @@ inline int16_t ssb(int16_t in)
   static uint8_t alc = 255;   // gain = alc / 256; can only reduce the gain set by TX Drive, so does not raise background noise
   static uint8_t alc_cnt;
   if(drive < 8){
-    _amp = min(_amp, 0xffffU >> drive) << drive;  // prevents overflow
-    _amp = ((uint32_t)_amp * alc) >> 8;
+    _amp = min(_amp, 0x7fffU >> drive) << drive;  // prevents overflow
+    _amp = mul8(_amp, alc);
     if(_amp > ALC_LEVEL){ if(alc > 8) alc -= (alc >> 3) + 1; alc_cnt = 0; }       // fast attack
-    else if(++alc_cnt == 60){ alc_cnt = 0; if(alc < 255) alc += (alc >> 5) + 1; if(alc < 8) alc = 255; }  // slow decay
+    else if(++alc_cnt == 78){ alc_cnt = 0; if(alc < 255) alc += (alc >> 5) + 1; if(alc < 8) alc = 255; }  // slow decay
   }
-  _amp = ((_amp > 255) || (drive == 8)) ? 255 : _amp; // clip or when drive=8 use max output
-  amp = (tx) ? lut[_amp] : 0;
+  uint8_t am = ((_amp > 255) || (drive == 8)) ? 255 : _amp; // clip or when drive=8 use max output
+  static uint8_t am1;
+  int16_t e = (((int16_t)am - am1) >> 1) + am; am1 = am;
+  amp = (tx) ? lut[min(max(e, 0), 255)] : 0;
 
-  static int16_t prev_phase;
-  int16_t phase = ((uint32_t)ph * _UA) >> 16;  // 0.._UA-1
-
-  int16_t dp = phase - prev_phase;  // phase difference and restriction
-  prev_phase = phase;
-  if(dp >= _UA) dp -= _UA;
-
-  if(dp < TX_NEG_DP) dp = dp + _UA; // make negative phase shifts positive: prevents negative frequencies and will reduce spurs on other sideband
-
-  if(dp > MAX_DP){ // dp should be less than half unit-angle in order to keep frequencies below F_SAMP_TX/2
-    prev_phase = phase - (dp - MAX_DP);  // substract restdp
-    dp = MAX_DP;
+  static uint16_t ph1;
+  uint16_t dp = ph - ph1 + TX_NEG;                       // phase step, range -108..+252 degrees
+  ph1 = ph;
+  if(filt){                                              // restrict the bandwidth
+    uint16_t m = (filt == 3) ? TX_STEP(1500) : TX_STEP(3000);
+    if(dp > m){ ph1 -= dp - m; dp = m; }
   }
-  if(mode == USB)
-    return dp * ( _F_SAMP_TX / _UA); // calculate frequency-difference based on phase-difference
-  else
-    return dp * (-_F_SAMP_TX / _UA);
+  return dp;
 }
 
 #define MIC_ATTEN  0  // 0*6dB attenuation (note that the LSB bits are quite noisy)
@@ -128,7 +127,7 @@ static int16_t _adc;
 
 #ifdef TX_REVERB
 volatile uint8_t reverb = 0;           // 0 = off, 1..4 = reverb level
-#define REV_N1 145                     // two comb filters with different delays (37ms, 29ms in FM and AM; 48ms, 38ms in SSB)
+#define REV_N1 145                     // two comb filters with different delays (37ms, 29ms)
 #define REV_N2 113
 static int8_t rev1[REV_N1], rev2[REV_N2];
 inline int8_t rev_comb(int8_t* p, int16_t x)  // returns delayed sample, stores input + 5/8 of the delayed sample
@@ -165,7 +164,7 @@ volatile uint8_t beep = 0;             // 0 = microphone, 1 = 800Hz, 2 = 1200Hz
 int8_t beep_sample()
 {
   static int8_t p;                     // phase, 256 = 360 degrees
-  uint8_t d = (mode >= FM) ? 256L * 800 / F_SAMP_TX_FM : 256L * 800 / F_SAMP_TX;
+  const uint8_t d = 256L * 800 / F_SAMP_TX;
   p += (beep == 1) ? d : d + (d >> 1);
   return (p * (128 - abs(p))) / 41;    // sine wave approximation, amplitude 100
 }
@@ -182,18 +181,21 @@ void dsp_tx()
   int16_t adc;                         // current ADC sample 10-bits analog input, NOTE: first ADCL, then ADCH
   adc = ADC;
   ADCSRA |= (1 << ADSC);
-  si5351.SendPLLRegisterBulk();       // submit frequency registers to SI5351 over 731kbit/s I2C (transfer takes 64/731 = 88us, then PLL-loopfilter probably needs 50us to stabalize)
-  OCR1BL = amp;                      // submit amplitude to PWM register (takes about 1/32125 = 31us+/-31us to propagate) -> amplitude-phase-alignment error is about 30-50us
+  static uint8_t amp1;                 // the amplitude goes in three steps to its new value
+  uint8_t d = ((uint16_t)amp1 + amp) >> 1;
+  OCR1BL = d;                          // 2nd step
+  si5351.SendPLLRegisterBulk();        // submit frequency registers to SI5351 over 731kbit/s I2C (takes 54us)
+  OCR1BL = amp1 = amp;                 // 3rd step
   adc += ADC;
 ADCSRA |= (1 << ADSC);  // causes RFI on QCX-SSB units (not on units with direct biasing); ENABLE this line when using direct biasing!!
-  int16_t df = ssb(_adc >> MIC_ATTEN); // convert analog input into phase-shifts (carrier out by periodic frequency shifts)
+  uint16_t dp = ssb(_adc >> MIC_ATTEN); // convert analog input into amplitude and phase steps
+  OCR1BL = amp1 + (((int16_t)amp - amp1) >> 2);  // 1st step
   adc += ADC;
   ADCSRA |= (1 << ADSC);
-  si5351.freq_calc_fast(df);           // calculate SI5351 registers based on frequency shift and carrier frequency
+  si5351.phase_calc_fast(dp, mode != USB);  // calculate SI5351 registers
   adc += ADC;
   ADCSRA |= (1 << ADSC);
-#define AF_BIAS   32
-  _adc = (mic_fx(adc)/4 - (512 - AF_BIAS));        // now make sure that we keep a postive bias offset (to prevent the phase swapping 180 degrees and potentially causing negative feedback (RFI)
+  _adc = mic_fx(adc) - 2048;
 
 #ifdef CARRIER_COMPLETELY_OFF_ON_LOW
   if(tx == 1){ OCR1BL = 0; si5351.SendRegister(SI_CLK_OE, TX0RX0); }   // disable carrier

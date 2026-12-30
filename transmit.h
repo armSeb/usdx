@@ -8,7 +8,7 @@ void vox_poll()  // takes mic samples and feeds the ssb processing function to d
   if(!vox_tx){ // VOX not active
     vox_adc += analogSampleMic();
     if(vox_sample++ == 16){  // take N sample, then process
-      ssb(((int16_t)(vox_adc/16) - (512 - AF_BIAS)) >> MIC_ATTEN);   // sampling mic
+      ssb((int16_t)(vox_adc / 4) - 2048);   // sampling mic
       vox_sample = 0;
       vox_adc = 0;
     }
