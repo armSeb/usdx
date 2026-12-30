@@ -62,6 +62,7 @@
 #define FM_DEEMPH        2   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
 #define FM_DEV        3000   // FM TX: maximum deviation in Hz (CB standard: 2000); TX Drive sets the maximum microphone gain
 #define SSB_FLAT_FILT    1   // Flat (0.5dB Chebyshev) SSB filters instead of the original ones that emphasize 1.5..2.5kHz
+#define TX_REVERB        1   // SSB/AM/FM TX: small reverb on the microphone, menu "Reverb" 0 (off) .. 4; uses 0.3kB RAM
 #define TX_SSB_CORDIC    1   // SSB TX: exact phase/magnitude without 16-bit overflow on loud audio (original arctan3 overflows as soon as mic level exceeds approx. -10dBFS)
 #define TX_ALC           1   // SSB TX: automatic level control, instead of hard clipping of the envelope when mic level * TX Drive is too high
 #define ALC_LEVEL      320   // ALC threshold (255 = PA maximum): lower is cleaner, higher gives more average power (400: +1.5dB)
@@ -2024,7 +2025,8 @@ inline int16_t ssb(int16_t in)
   int16_t i, q;
   uint8_t j;
   static int16_t v[16];
-  for(j = 0; j != 15; j++) v[j] = v[j + 1];
+  #define _SH(k) v[k] = v[k + 1];
+  _SH(0) _SH(1) _SH(2) _SH(3) _SH(4) _SH(5) _SH(6) _SH(7) _SH(8) _SH(9) _SH(10) _SH(11) _SH(12) _SH(13) _SH(14)  // unrolled to save CPU time
 #ifdef MORE_MIC_GAIN
 //#define DIG_MODE  // optimization for digital modes: for super flat TX spectrum, (only down < 100Hz to cut-off DC components)
 #ifdef DIG_MODE
@@ -2131,6 +2133,35 @@ bool squelch_open = true;
 // This is the ADC ISR, issued with sample-rate via timer1 compb interrupt.
 // It performs in real-time the ADC sampling, calculation of SSB phase-differences, calculation of SI5351 frequency registers and send the registers to SI5351 over I2C.
 static int16_t _adc;
+
+#ifdef TX_REVERB
+volatile uint8_t reverb = 0;           // 0 = off, 1..4 = reverb level
+#define REV_N1 179                     // two comb filters with different delays (37ms, 29ms)
+#define REV_N2 139
+static int8_t rev1[REV_N1], rev2[REV_N2];
+inline int8_t rev_comb(int8_t* p, int16_t x)  // returns delayed sample, stores input + 5/8 of the delayed sample
+{
+  int8_t c = *p;
+  x += c * 5 / 8;                      // division rounds to zero, so that the tail always fades out
+  *p = min(max(x, -127), 127);
+  return c;
+}
+inline int16_t mic_fx(int16_t in)      // in: sum of 4 ADC samples (0..4092)
+{
+  if(!reverb) return in;
+  static int16_t dc; static uint8_t n1, n2;
+  int16_t x = in - 2048 - (dc >> 4); dc += x;  // high-pass (48Hz)
+  x >>= 2;
+  int16_t wet = rev_comb(&rev1[n1], x) - rev_comb(&rev2[n2], x);
+  if(++n1 == REV_N1) n1 = 0;
+  if(++n2 == REV_N2) n2 = 0;
+  in += (wet * reverb) >> 1;
+  return min(max(in, 0), 4092);
+}
+#else
+#define mic_fx(x)  (x)
+#endif //TX_REVERB
+
 void dsp_tx()
 { // jitter dependent things first
 #ifdef MULTI_ADC  // SSB with multiple ADC conversions:
@@ -2158,7 +2189,7 @@ ADCSRA |= (1 << ADSC);  // causes RFI on QCX-SSB units (not on units with direct
   ADCSRA |= (1 << ADSC);
   //_adc = (adc/4 - 512);
 #define AF_BIAS   32
-  _adc = (adc/4 - (512 - AF_BIAS));        // now make sure that we keep a postive bias offset (to prevent the phase swapping 180 degrees and potentially causing negative feedback (RFI)
+  _adc = (mic_fx(adc)/4 - (512 - AF_BIAS));        // now make sure that we keep a postive bias offset (to prevent the phase swapping 180 degrees and potentially causing negative feedback (RFI)
 #else  // SSB with single ADC conversion:
   ADCSRA |= (1 << ADSC);    // start next ADC conversion (trigger ADC interrupt if ADIE flag is set)
   //OCR1BL = amp;                        // submit amplitude to PWM register (actually this is done in advance (about 140us) of phase-change, so that phase-delays in key-shaping circuit filter can settle)
@@ -2221,7 +2252,7 @@ void dsp_tx_am()
 { // jitter dependent things first
   ADCSRA |= (1 << ADSC);    // start next ADC conversion (trigger ADC interrupt if ADIE flag is set)
   OCR1BL = amp;                        // submit amplitude to PWM register (actually this is done in advance (about 140us) of phase-change, so that phase-delays in key-shaping circuit filter can settle)
-  int16_t adc = ADC - 512; // current ADC sample 10-bits analog input, NOTE: first ADCL, then ADCH
+  int16_t adc = mic_fx(ADC * 4) / 4 - 512; // current ADC sample 10-bits analog input, NOTE: first ADCL, then ADCH
   int16_t in = (adc >> MIC_ATTEN);
   in = in << (drive-4);
   //static int16_t dc;
@@ -2262,7 +2293,7 @@ void dsp_tx_fm()
   si5351.freq_calc_fast(df);           // calculate SI5351 registers based on frequency shift and carrier frequency
   adc += ADC;
   ADCSRA |= (1 << ADSC);
-  _adc = adc - 4 * 512;
+  _adc = mic_fx(adc) - 4 * 512;
 }
 
 #define EA(y, x, one_over_alpha)  (y) = (y) + ((x) - (y)) / (one_over_alpha); // exponental averaging [Lyons 13.33.1]
@@ -3974,6 +4005,9 @@ void switch_rxtx(uint8_t tx_enable){
 #endif //TX_DELAY
   tx = tx_enable;
   if(tx_enable){  // tx
+#ifdef TX_REVERB
+    memset(rev1, 0, sizeof(rev1)); memset(rev2, 0, sizeof(rev2));  // no tail of the previous transmission
+#endif
     _centiGain = centiGain;  // backup AGC setting
 #ifdef SEMI_QSK
     semi_qsk_timeout = 0;
@@ -4425,11 +4459,11 @@ const char* agc_label[] = { "OFF", "Fast", "Slow" };
 
 #define _N(a) sizeof(a)/sizeof(a[0])
 
-#define N_PARAMS 45  // number of (visible) parameters
+#define N_PARAMS 46  // number of (visible) parameters
 
 #define N_ALL_PARAMS (N_PARAMS+5)  // number of parameters
 
-enum params_t {_NULL, VOLUME, SQUELCH, MODE, FILTER, BAND, STEP, VFOSEL, RIT, AGC, NR, ATT, ATT2, SMETER, SWRMETER, CWDEC, CWTONE, CWOFF, SEMIQSK, KEY_WPM, KEY_MODE, KEY_PIN, KEY_TX, VOX, VOXGAIN, DRIVE, TXDELAY, MOX, CWINTERVAL, CWMSG1, CWMSG2, CWMSG3, CWMSG4, CWMSG5, CWMSG6, PWM_MIN, PWM_MAX, SIFXTAL, IQ_ADJ, CALIB, SR, CPULOAD, PARAM_A, PARAM_B, PARAM_C, BACKL, FREQA, FREQB, MODEA, MODEB, VERS, ALL=0xff};
+enum params_t {_NULL, VOLUME, SQUELCH, MODE, FILTER, BAND, STEP, VFOSEL, RIT, AGC, NR, ATT, ATT2, SMETER, SWRMETER, CWDEC, CWTONE, CWOFF, SEMIQSK, KEY_WPM, KEY_MODE, KEY_PIN, KEY_TX, VOX, VOXGAIN, DRIVE, TXDELAY, MOX, REVERB, CWINTERVAL, CWMSG1, CWMSG2, CWMSG3, CWMSG4, CWMSG5, CWMSG6, PWM_MIN, PWM_MAX, SIFXTAL, IQ_ADJ, CALIB, SR, CPULOAD, PARAM_A, PARAM_B, PARAM_C, BACKL, FREQA, FREQB, MODEA, MODEB, VERS, ALL=0xff};
 
 int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
 {
@@ -4492,6 +4526,13 @@ int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
 #endif
 #ifdef MOX_ENABLE
     case MOX:     paramAction(action, mox, 0x35, F("MOX"), NULL, 0, 2, false); break;
+#endif
+#ifdef TX_REVERB
+    case REVERB:  // stored in the last EEPROM byte, so that all other settings keep their position (no reset of settings)
+      if(action == SAVE) eeprom_write_byte((uint8_t*)E2END, reverb);
+      else if(action == LOAD){ reverb = eeprom_read_byte((uint8_t*)E2END); if(reverb > 4) reverb = 0; }
+      else if(action != SKIP) paramAction(action, reverb, 0x36, F("Reverb"), NULL, 0, 4, false);
+      break;
 #endif
 #ifdef CW_MESSAGE
     case CWINTERVAL: paramAction(action, cw_msg_interval, 0x41, F("CQ Interval"), NULL, 0, 60, false); break;
