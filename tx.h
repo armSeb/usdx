@@ -93,15 +93,14 @@ inline uint16_t ssb(int16_t in)  // in: microphone sample (12 bits); returns the
   if(vox) _vox(_amp > vox_thresh);
 #endif
 
-  static uint8_t alc = 255;   // gain = alc / 256; can only reduce the gain set by TX Drive, so does not raise background noise
-  static uint8_t alc_cnt;
+  // Fixed microphone gain, set by TX Drive in steps of 4..5dB: no automatic gain, so the background noise does not come up in pauses
+  static const uint8_t gain[] = { 6, 11, 20, 32, 51, 81, 128, 203 };
+  uint8_t am = 255;                       // drive = 8: always maximum output
   if(drive < 8){
-    _amp = min(_amp, 0x7fffU >> drive) << drive;  // prevents overflow
-    _amp = mul8(_amp, alc);
-    if(_amp > ALC_LEVEL){ if(alc > 8) alc -= (alc >> 3) + 1; alc_cnt = 0; }       // fast attack
-    else if(++alc_cnt == 78){ alc_cnt = 0; if(alc < 255) alc += (alc >> 5) + 1; if(alc < 8) alc = 255; }  // slow decay
+    _amp = mul8(_amp << 4, gain[drive]);
+    if(_amp > 192) _amp = 192 + min((_amp - 192) >> 2, 63);  // the loudest peaks are limited smoothly
+    am = _amp;
   }
-  uint8_t am = ((_amp > 255) || (drive == 8)) ? 255 : _amp; // clip or when drive=8 use max output
   static uint8_t am1;
   int16_t e = (((int16_t)am - am1) >> 1) + am; am1 = am;
   amp = (tx) ? lut[min(max(e, 0), 255)] : 0;
