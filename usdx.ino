@@ -59,9 +59,11 @@
 #define RX_IF_FM       500   // FM carrier position in Hz (LO = freq - RX_IF_FM)
 #define RX_AC_EQ         1   // FM RX: compensates the high-pass of the ADC coupling (0.1uF into 10k||10k = 318Hz); disable when your hardware is DC-coupled
 #define FM_OFFSET_METER  1   // FM RX: S-meter mode "Custom" shows the measured carrier position in Hz (RX_IF_FM = on frequency)
-#define FM_DEEMPH        2   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
-#define FM_DEV        3000   // FM TX: maximum deviation in Hz (CB standard: 2000); TX Drive sets the maximum microphone gain
+#define FM_AUTO_ATT      1   // FM RX: switches the attenuator on (-20dB, then -33dB) when the ADC is about to clip; clipping gives a loud noise in FM
+#define FM_DEEMPH        1   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
+#define FM_DEV        3000   // FM TX: maximum deviation in Hz (CB standard: 2000); menu "FM Mic Gain" sets the maximum microphone gain
 #define SSB_FLAT_FILT    1   // Flat (0.5dB Chebyshev) SSB filters instead of the original ones that emphasize 1.5..2.5kHz
+#define ROGER_BEEP       1   // SSB/AM/FM TX: two-tone beep when PTT is released, menu "Roger Beep"
 #define TX_REVERB        1   // SSB/AM/FM TX: small reverb on the microphone, menu "Reverb" 0 (off) .. 4; uses 0.3kB RAM
 #define TX_SSB_CORDIC    1   // SSB TX: exact phase/magnitude without 16-bit overflow on loud audio (original arctan3 overflows as soon as mic level exceeds approx. -10dBFS)
 #define TX_ALC           1   // SSB TX: automatic level control, instead of hard clipping of the envelope when mic level * TX Drive is too high
@@ -2146,7 +2148,7 @@ inline int8_t rev_comb(int8_t* p, int16_t x)  // returns delayed sample, stores 
   *p = min(max(x, -127), 127);
   return c;
 }
-inline int16_t mic_fx(int16_t in)      // in: sum of 4 ADC samples (0..4092)
+inline int16_t mic_reverb(int16_t in)  // in: sum of 4 ADC samples (0..4092)
 {
   if(!reverb) return in;
   static int16_t dc; static uint8_t n1, n2;
@@ -2159,8 +2161,25 @@ inline int16_t mic_fx(int16_t in)      // in: sum of 4 ADC samples (0..4092)
   return min(max(in, 0), 4092);
 }
 #else
-#define mic_fx(x)  (x)
+#define mic_reverb(x)  (x)
 #endif //TX_REVERB
+
+volatile uint8_t roger = 0;            // roger beep enabled
+volatile uint8_t beep = 0;             // 0 = microphone, 1 = 800Hz, 2 = 1200Hz
+int8_t beep_sample()
+{
+  static const int8_t t1[] = { 0, 87, 87, 0, -87, -87 }, t2[] = { 0, 100, 0, -100 };  // sine wave at 1/6, 1/4 of the sample-rate
+  static uint8_t n;
+  if(++n >= ((beep == 1) ? 6 : 4)) n = 0;
+  return (beep == 1) ? t1[n] : t2[n];
+}
+inline int16_t mic_fx(int16_t in)
+{
+#ifdef ROGER_BEEP
+  if(beep) return 2048 + beep_sample() * 4;
+#endif
+  return mic_reverb(in);
+}
 
 void dsp_tx()
 { // jitter dependent things first
@@ -2263,19 +2282,25 @@ void dsp_tx_am()
   amp=in;// lut[in];
 }
 
+volatile uint8_t fm_gain = 3;         // microphone gain for FM (6dB steps), independent of TX Drive
 inline int16_t fm_mod(int16_t in)  // in: microphone sample (12 bits), returns frequency deviation in Hz
 {
   static int16_t dc, z1;
   dc += (in * 4 - dc) >> 3;            // remove DC (95Hz high-pass), otherwise microphone bias shifts the carrier
   in -= dc >> 2;
   int16_t ac = in * 3 - z1 * 2; z1 = in; // pre-emphasis: +3dB at 300Hz, +10dB at 1kHz, +14dB at 2kHz
-  static uint8_t g = 255, cnt;         // automatic gain: full deviation on normal speech, without crushing loud speech
+  static uint8_t g = 64, cnt, hold; static int16_t pk;  // automatic gain: full deviation on normal speech, without crushing loud speech
   int32_t y = (int32_t)ac * g;
-  uint8_t sh = drive + 2;
+  uint8_t sh = fm_gain + 2;
   y = (sh < 8) ? y >> (8 - sh) : y << (sh - 8);
   int16_t df = min(max(y, -FM_DEV), FM_DEV);  // deviation limiter
   if(df != y){ if(g > 8) g -= (g >> 4) + 1; cnt = 0; }          // fast attack (few ms)
-  else if(++cnt == 32){ cnt = 0; g = min(g + (g >> 5) + 1, 255); }  // slow release (0.4s)
+  else {
+    pk = max(pk, abs(df));
+    if(++cnt == 32){ cnt = 0;            // slow release (0.4s) while speaking; in pauses the gain is (almost) kept, otherwise the background noise comes up
+      if((pk > FM_DEV / 6) || (++hold == 32)){ hold = 0; g = min(g + (g >> 5) + 1, 255); }
+      pk = 0; }
+  }
   return df;
 }
 
@@ -2287,13 +2312,17 @@ void dsp_tx_fm()
   si5351.SendPLLRegisterBulk();       // submit frequency registers to SI5351 over 731kbit/s I2C (transfer takes 64/731 = 88us, then PLL-loopfilter probably needs 50us to stabalize)
   adc += ADC;
   ADCSRA |= (1 << ADSC);
+#ifdef ROGER_BEEP
+  int16_t df = (beep) ? beep_sample() * 20 : fm_mod(_adc);  // beep with 2kHz deviation
+#else
   int16_t df = fm_mod(_adc);
+#endif
   adc += ADC;
   ADCSRA |= (1 << ADSC);
   si5351.freq_calc_fast(df);           // calculate SI5351 registers based on frequency shift and carrier frequency
   adc += ADC;
   ADCSRA |= (1 << ADSC);
-  _adc = mic_fx(adc) - 4 * 512;
+  _adc = mic_reverb(adc) - 4 * 512;
 }
 
 #define EA(y, x, one_over_alpha)  (y) = (y) + ((x) - (y)) / (one_over_alpha); // exponental averaging [Lyons 13.33.1]
@@ -2567,6 +2596,8 @@ volatile uint8_t agc = 1;
 #endif
 volatile uint8_t nr = 0;
 volatile uint8_t att = 0;
+uint8_t auto_att = 0;  // automatic attenuator (FM): 0 = off, 1 = -20dB, 2 = -33dB
+#define EFF_ATT  (att | ((auto_att == 0) ? 0 : (auto_att == 1) ? 2 : 3))
 volatile uint8_t att2 = 2;  // Minimum att2 increased, to prevent numeric overflow on strong signals
 volatile uint8_t _init = 0;
 
@@ -2916,6 +2947,7 @@ volatile int16_t i, q;
 // CORDIC (vectoring) is used to obtain magnitude (AM) and phase (FM) with shifts and additions only.
 #define _CORDIC(k, a)  { int16_t t = i; if(q >= 0){ i += q >> k; q -= t >> k; ph += a; } else { i -= q >> k; q += t >> k; ph -= a; } }
 static int16_t rx_level;
+volatile uint8_t fm_treble = 3;    // FM RX treble: 0 = dark .. 4 = flat response 150..3000Hz
 volatile int16_t fm_off = 0;       // measured carrier position, average of 256 samples; unit 0.477Hz
 inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additional bit of resolution
 {
@@ -2954,7 +2986,9 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
     ac -= (int16_t)(dc >> 5); dc += ac;  // remove IF and tuning offset
     static int16_t lp;
     lp += (ac - lp) >> FM_DEEMPH;  // de-emphasis
-    ac = lp >> ((FM_DEEMPH > 1) ? 3 : 4);
+    static int16_t l1;
+    ac = (lp + ((int32_t)(lp - l1) * fm_treble >> 2)) >> ((FM_DEEMPH > 1) ? 3 : 4);  // treble lift (maximum +7dB at 2kHz, +9dB at 3kHz), compensates the loss in the output filter
+    l1 = lp;
   }
   return ac;
 }
@@ -2984,7 +3018,7 @@ inline int16_t slow_dsp(int16_t ac)
     else
       ac = ac << (volume-13);
   }
-  ac = min(max(ac, -290), 290);  // filter stages have a worst-case gain of 3.5 and wrap around above 1023
+  if(filt || (mode != FM)) ac = min(max(ac, -290), 290);  // filter stages have a worst-case gain of 3.5 and wrap around above 1023
   if(nr) ac = process_nr(ac);
 
 //  if(filt) ac = filt_var(ac) << 2;
@@ -3877,6 +3911,7 @@ int16_t smeter(int16_t ref = 0)
     if(dsp_cap == SDR) rms /= (256.0 * 1024.0 * (float)R * 8.0 * 500.0 * 1.414 / (0.707 * 1.1));   // = -98.8dB  1 rx gain stage: rmsV = ADC value * AREF / [ADC DR * processing gain * receiver gain * "RMS compensation"]
     else               rms /= (256.0 * 1024.0 * (float)R * 2.0 * 100.0 * 120.0 / (1.750 * 5.0));   // = -94.6dB
     dbm = 10 * log10((rms * rms) / 50) + 30 - ref; //from rmsV to dBm at 50R
+    dbm += (auto_att == 0) ? 0 : (auto_att == 1) ? 20 : 33;
 
     lcd.noCursor(); 
     if(smode == 1){ // dBm meter
@@ -3895,7 +3930,7 @@ int16_t smeter(int16_t ref = 0)
 #ifdef S_CUSTOM
     if(smode == 6){ // s_custom (currently AGC value)
 #ifdef FM_OFFSET_METER
-      if(mode == FM){ noInterrupts(); int16_t off = fm_off; interrupts(); lcd.setCursor(11, 0); lcd.print(off / 2); lcd.print("   "); } else  // carrier position in Hz
+      if(mode == FM){ noInterrupts(); int16_t off = fm_off; interrupts(); lcd.setCursor(11, 0); lcd.print(off / 2); lcd.print("   "); lcd.setCursor(15, 0); lcd.print(auto_att); } else  // carrier position in Hz
 #endif
       { lcd.setCursor(12, 0); lcd.print((int16_t)centiGain); lcd.print("  "); }
     }
@@ -3960,11 +3995,11 @@ void start_rx()
   if(dsp_cap == SDR){
 //#define SWAP_RX_IQ 1    // Swap I/Q ADC inputs, flips RX sideband
 #ifdef SWAP_RX_IQ
-    adc_start(1, !(att == 1)/*true*/, F_ADC_CONV); admux[0] = ADMUX;
-    adc_start(0, !(att == 1)/*true*/, F_ADC_CONV); admux[1] = ADMUX;
+    adc_start(1, !(EFF_ATT & 0x01)/*true*/, F_ADC_CONV); admux[0] = ADMUX;
+    adc_start(0, !(EFF_ATT & 0x01)/*true*/, F_ADC_CONV); admux[1] = ADMUX;
 #else
-    adc_start(0, !(att == 1)/*true*/, F_ADC_CONV); admux[0] = ADMUX;
-    adc_start(1, !(att == 1)/*true*/, F_ADC_CONV); admux[1] = ADMUX;
+    adc_start(0, !(EFF_ATT & 0x01)/*true*/, F_ADC_CONV); admux[0] = ADMUX;
+    adc_start(1, !(EFF_ATT & 0x01)/*true*/, F_ADC_CONV); admux[1] = ADMUX;
 #endif //SWAP_RX_IQ
   } else { // ANALOG, DSP
     adc_start(0, false, F_ADC_CONV); admux[0] = ADMUX; admux[1] = ADMUX;
@@ -3973,6 +4008,46 @@ void start_rx()
   timer2_start(F_SAMP_RX);  
   TCCR1A &= ~(1 << COM1B1); digitalWrite(KEY_OUT, LOW); // disable KEY_OUT PWM
 }
+
+void set_att()
+{
+  uint8_t a = EFF_ATT;
+  if(dsp_cap == SDR){
+    noInterrupts();
+#ifdef SWAP_RX_IQ
+    adc_start(1, !(a & 0x01)/*true*/, F_ADC_CONV); admux[0] = ADMUX;
+    adc_start(0, !(a & 0x01)/*true*/, F_ADC_CONV); admux[1] = ADMUX;
+#else
+    adc_start(0, !(a & 0x01)/*true*/, F_ADC_CONV); admux[0] = ADMUX;
+    adc_start(1, !(a & 0x01)/*true*/, F_ADC_CONV); admux[1] = ADMUX;
+#endif //SWAP_RX_IQ
+    interrupts();
+  }
+  digitalWrite(RX, !(a & 0x02)); // att bit 1 ON: attenuate -20dB by disabling RX line, switching Q5 (antenna input switch) into 100k resistence
+  pinMode(AUDIO1, (a & 0x04) ? OUTPUT : INPUT); // att bit 2 ON: attenuate -40dB by terminating ADC inputs with 10R
+  pinMode(AUDIO2, (a & 0x04) ? OUTPUT : INPUT);
+}
+
+#ifdef FM_AUTO_ATT
+// average level (|i| + |q|) of a carrier that just clips the ADC is about 8700 >> att2
+uint8_t auto_att_step(uint8_t a, uint16_t level)  // called every 80ms, returns new attenuator state
+{
+  static uint8_t cnt;
+  if(level > 4800){ cnt = 0; return (a < 2) ? a + 1 : a; }        // 5dB below clipping: attenuate immediately
+  if(a && (level < ((a == 2) ? 400 : 100))){ if(++cnt < 12) return a; a--; }  // signal weak for 1s: less attenuation
+  cnt = 0;
+  return a;
+}
+void auto_att_poll()
+{
+  static uint32_t t;
+  if(tx || ((uint32_t)(millis() - t) < 80)) return;
+  t = millis();
+  noInterrupts(); uint32_t avg = _absavg256; interrupts();
+  uint8_t a = (mode == FM) ? auto_att_step(auto_att, min((avg >> 8) << att2, 65535)) : 0;
+  if(a != auto_att){ auto_att = a; set_att(); }
+}
+#endif //FM_AUTO_ATT
 
 int16_t _centiGain = 0;
 
@@ -4097,7 +4172,7 @@ void switch_rxtx(uint8_t tx_enable){
       if((!semi_qsk_timeout) || (!semi_qsk))   // enable RX when no longer in semi-qsk phase; so RX and NTX/PTX outputs are switching only when in RX mode
 #endif //SEMI_QSK
       {
-        digitalWrite(RX, !(att == 2)); // RX (enable RX when attenuator not on)
+        digitalWrite(RX, !(EFF_ATT & 0x02)); // RX (enable RX when attenuator not on)
 #ifdef NTX
         digitalWrite(NTX, HIGH);  // RX (disable TX)
 #endif //NTX
@@ -4459,11 +4534,20 @@ const char* agc_label[] = { "OFF", "Fast", "Slow" };
 
 #define _N(a) sizeof(a)/sizeof(a[0])
 
-#define N_PARAMS 46  // number of (visible) parameters
+#define N_PARAMS 49  // number of (visible) parameters
 
 #define N_ALL_PARAMS (N_PARAMS+5)  // number of parameters
 
-enum params_t {_NULL, VOLUME, SQUELCH, MODE, FILTER, BAND, STEP, VFOSEL, RIT, AGC, NR, ATT, ATT2, SMETER, SWRMETER, CWDEC, CWTONE, CWOFF, SEMIQSK, KEY_WPM, KEY_MODE, KEY_PIN, KEY_TX, VOX, VOXGAIN, DRIVE, TXDELAY, MOX, REVERB, CWINTERVAL, CWMSG1, CWMSG2, CWMSG3, CWMSG4, CWMSG5, CWMSG6, PWM_MIN, PWM_MAX, SIFXTAL, IQ_ADJ, CALIB, SR, CPULOAD, PARAM_A, PARAM_B, PARAM_C, BACKL, FREQA, FREQB, MODEA, MODEB, VERS, ALL=0xff};
+enum params_t {_NULL, VOLUME, SQUELCH, MODE, FILTER, BAND, STEP, VFOSEL, RIT, AGC, NR, ATT, ATT2, SMETER, SWRMETER, CWDEC, CWTONE, CWOFF, SEMIQSK, KEY_WPM, KEY_MODE, KEY_PIN, KEY_TX, VOX, VOXGAIN, DRIVE, TXDELAY, MOX, REVERB, FMGAIN, ROGER, FMTREB, CWINTERVAL, CWMSG1, CWMSG2, CWMSG3, CWMSG4, CWMSG5, CWMSG6, PWM_MIN, PWM_MAX, SIFXTAL, IQ_ADJ, CALIB, SR, CPULOAD, PARAM_A, PARAM_B, PARAM_C, BACKL, FREQA, FREQB, MODEA, MODEB, VERS, ALL=0xff};
+
+// parameters stored at the end of the EEPROM, so that all other settings keep their position (no reset of settings)
+void extraParam(uint8_t action, volatile uint8_t& value, uint8_t pos, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray[], uint8_t _max, uint8_t _default)
+{
+  uint8_t* p = (uint8_t*)E2END - pos;
+  if(action == SAVE) eeprom_write_byte(p, value);
+  else if(action == LOAD){ value = eeprom_read_byte(p); if(value > _max) value = _default; }
+  else if(action != SKIP) paramAction(action, value, menuid, label, enumArray, 0, _max, false);
+}
 
 int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
 {
@@ -4528,12 +4612,13 @@ int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
     case MOX:     paramAction(action, mox, 0x35, F("MOX"), NULL, 0, 2, false); break;
 #endif
 #ifdef TX_REVERB
-    case REVERB:  // stored in the last EEPROM byte, so that all other settings keep their position (no reset of settings)
-      if(action == SAVE) eeprom_write_byte((uint8_t*)E2END, reverb);
-      else if(action == LOAD){ reverb = eeprom_read_byte((uint8_t*)E2END); if(reverb > 4) reverb = 0; }
-      else if(action != SKIP) paramAction(action, reverb, 0x36, F("Reverb"), NULL, 0, 4, false);
-      break;
+    case REVERB:  extraParam(action, reverb, 0, 0x36, F("Reverb"), NULL, 4, 0); break;
 #endif
+    case FMGAIN:  extraParam(action, fm_gain, 1, 0x37, F("FM Mic Gain"), NULL, 8, 3); break;
+#ifdef ROGER_BEEP
+    case ROGER:   extraParam(action, roger, 2, 0x38, F("Roger Beep"), offon_label, 1, 0); break;
+#endif
+    case FMTREB:  extraParam(action, fm_treble, 3, 0x39, F("FM RX Treble"), NULL, 4, 3); break;
 #ifdef CW_MESSAGE
     case CWINTERVAL: paramAction(action, cw_msg_interval, 0x41, F("CQ Interval"), NULL, 0, 60, false); break;
     case CWMSG1:    paramAction(action, cw_msg[0],   0x42, F("CQ Message"), sizeof(cw_msg)); break;
@@ -5344,6 +5429,7 @@ void setup()
   show_banner();  // remove release number
 
   start_rx();
+  set_att();  // apply attenuator setting from EEPROM
 
 #if defined(CAT) || defined(TESTBENCH)
 #ifdef CAT_STREAMING
@@ -5371,6 +5457,9 @@ static int32_t _step = 0;
 
 void loop()
 {
+#ifdef FM_AUTO_ATT
+  auto_att_poll();
+#endif
 #ifdef VOX_ENABLE
   if((vox) && ((mode == LSB) || (mode == USB))){  // If VOX enabled (and in LSB/USB mode), then take mic samples and feed ssb processing function, to derive amplitude, and potentially detect cross vox_threshold to detect a TX or RX event: this is expressed in tx variable
     if(!vox_tx){ // VOX not active
@@ -5514,6 +5603,9 @@ void loop()
       if(inv ^ _digitalRead(BUTTONS)) break;  // break if button is pressed (to prevent potential lock-up)
     } while(!_digitalRead(pin)); // until released
     // PTT released
+#ifdef ROGER_BEEP
+    if(roger && (mode != CW)){ beep = 1; delay(90); beep = 2; delay(110); beep = 0; }
+#endif
 
     switch_rxtx(0);
    }
@@ -5834,22 +5926,7 @@ void loop()
         }
 #endif
         //if(menu == VOX){ if(vox){ vox_thresh-=1; } else { vox_thresh+=1; }; }
-        if(menu == ATT){ // post-handling ATT parameter
-          if(dsp_cap == SDR){
-            noInterrupts();
-          #ifdef SWAP_RX_IQ
-            adc_start(1, !(att & 0x01)/*true*/, F_ADC_CONV); admux[0] = ADMUX;
-            adc_start(0, !(att & 0x01)/*true*/, F_ADC_CONV); admux[1] = ADMUX;
-          #else
-            adc_start(0, !(att & 0x01)/*true*/, F_ADC_CONV); admux[0] = ADMUX;
-            adc_start(1, !(att & 0x01)/*true*/, F_ADC_CONV); admux[1] = ADMUX;
-          #endif //SWAP_RX_IQ
-            interrupts();
-          }
-          digitalWrite(RX, !(att & 0x02)); // att bit 1 ON: attenuate -20dB by disabling RX line, switching Q5 (antenna input switch) into 100k resistence
-          pinMode(AUDIO1, (att & 0x04) ? OUTPUT : INPUT); // att bit 2 ON: attenuate -40dB by terminating ADC inputs with 10R
-          pinMode(AUDIO2, (att & 0x04) ? OUTPUT : INPUT);
-        }
+        if(menu == ATT) set_att(); // post-handling ATT parameter
         if(menu == SIFXTAL){
           change = true;
         }
