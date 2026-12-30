@@ -58,6 +58,8 @@
 #define RX_IF_AM       800   // AM carrier position in Hz (LO = freq - RX_IF_AM)
 #define RX_IF_FM       500   // FM carrier position in Hz (LO = freq - RX_IF_FM)
 #define RX_AC_EQ         1   // FM RX: compensates the high-pass of the ADC coupling (0.1uF into 10k||10k = 318Hz); disable when your hardware is DC-coupled
+#define FM_DEEMPH        1   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
+#define FM_DEV        2000   // FM TX: maximum deviation in Hz (2000 for CB); microphone sensitivity is set with TX Drive
 #define SSB_FLAT_FILT    1   // Flat (0.5dB Chebyshev) SSB filters instead of the original ones that emphasize 1.5..2.5kHz
 #define TX_SSB_CORDIC    1   // SSB TX: exact phase/magnitude without 16-bit overflow on loud audio (original arctan3 overflows as soon as mic level exceeds approx. -10dBFS)
 #define TX_ALC           1   // SSB TX: automatic level control, instead of hard clipping of the envelope when mic level * TX Drive is too high
@@ -2229,17 +2231,34 @@ void dsp_tx_am()
   amp=in;// lut[in];
 }
 
+inline int16_t fm_mod(int16_t in)  // in: microphone sample (12 bits), returns frequency deviation in Hz
+{
+  static int16_t dc, z1, z2;
+  dc += (in * 4 - dc) >> 3;            // remove DC (95Hz high-pass), otherwise microphone bias shifts the carrier
+  in -= dc >> 2;
+  int16_t ac = in * 2 - z1; z1 = in;   // pre-emphasis: +6dB at 1kHz, +9dB at 2kHz
+  uint8_t sh = drive + 1;
+  int16_t lim = FM_DEV >> sh;
+  ac = min(max(ac, -lim), lim) << sh;  // deviation limiter
+  int16_t df = (ac + z2) / 2; z2 = ac; // low-pass, reduces harmonics of limiter
+  return df;
+}
+
 void dsp_tx_fm()
 { // jitter dependent things first
-  ADCSRA |= (1 << ADSC);    // start next ADC conversion (trigger ADC interrupt if ADIE flag is set)
+  int16_t adc = ADC;                   // sum of 4 ADC samples, as in dsp_tx()
+  ADCSRA |= (1 << ADSC);
   OCR1BL = lut[255];                   // submit amplitude to PWM register (actually this is done in advance (about 140us) of phase-change, so that phase-delays in key-shaping circuit filter can settle)
   si5351.SendPLLRegisterBulk();       // submit frequency registers to SI5351 over 731kbit/s I2C (transfer takes 64/731 = 88us, then PLL-loopfilter probably needs 50us to stabalize)
-  int16_t adc = ADC - 512; // current ADC sample 10-bits analog input, NOTE: first ADCL, then ADCH
-  int16_t in = (adc >> MIC_ATTEN);
-  in = in << (drive+2);
-  int16_t df = in;
-
+  adc += ADC;
+  ADCSRA |= (1 << ADSC);
+  int16_t df = fm_mod(_adc);
+  adc += ADC;
+  ADCSRA |= (1 << ADSC);
   si5351.freq_calc_fast(df);           // calculate SI5351 registers based on frequency shift and carrier frequency
+  adc += ADC;
+  ADCSRA |= (1 << ADSC);
+  _adc = adc - 4 * 512;
 }
 
 #define EA(y, x, one_over_alpha)  (y) = (y) + ((x) - (y)) / (one_over_alpha); // exponental averaging [Lyons 13.33.1]
@@ -2561,7 +2580,8 @@ inline int16_t process_agc(int16_t in)
     int32_t l = (int32_t)(centiGain >> 5) * in;         // net gain >= 1
     out = (l > INT16_MAX) ? INT16_MAX : (l < -INT16_MAX) ? -INT16_MAX : l;  // saturate instead of wrap-around on sudden strong signals
   } else
-    out = (centiGain >> 2) * (in >> 3);  // net gain < 1
+    { int32_t l = (int32_t)(centiGain >> 2) * (in >> 3);  // net gain < 1
+    out = (l > INT16_MAX) ? INT16_MAX : (l < -INT16_MAX) ? -INT16_MAX : l; }
   out >>= 2;
 
   if(HI(abs(out)) > HI(1536) && centiGain > 16){
@@ -2866,8 +2886,9 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
   rx_level = (abs(i) + abs(q)) >> ((mode == AM) ? 1 : 0);  // carrier level for S-meter/squelch; average is 1.27 * magnitude, as for SSB
 #ifdef RX_AC_EQ
   if(mode == FM){ static int16_t si, sq;  // leaky integrators: y = x + 2*pi*318/7812 * sum(x), moves the 318Hz high-pass corner to 39Hz
-    si += i - ((si + 16) >> 5); i += (si + 2) >> 2;
-    sq += q - ((sq + 16) >> 5); q += (sq + 2) >> 2; }
+    // clipped strong signals close to the LO charge the integrators beyond 16 bits, so saturate (a wrap-around gives loud noise)
+    si += i - ((si + 16) >> 5); si = min(max(si, -24000), 24000); i += (si + 2) >> 2;
+    sq += q - ((sq + 16) >> 5); sq = min(max(sq, -24000), 24000); q += (sq + 2) >> 2; }
 #endif
   uint16_t ph = 0;  // 65536 = 360 degrees
   if(mode == AM){
@@ -2889,8 +2910,8 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
     ph1 = ph;
     ac -= (int16_t)(dc >> 5); dc += ac;  // remove IF and tuning offset
     static int16_t lp;
-    lp += (ac - lp) >> 2;  // de-emphasis
-    ac = lp >> 2;
+    lp += (ac - lp) >> FM_DEEMPH;  // de-emphasis
+    ac = lp >> 4;
   }
   return ac;
 }
@@ -2902,11 +2923,11 @@ inline int16_t slow_dsp(int16_t ac)
 
 
   // With AGC, volume is applied after NR and filter, otherwise these would operate on 6..7 bits only (rounding noise).
-  uint8_t sr = 2;  // headroom for NR/filter
+  uint8_t sr = 3;  // headroom for NR/filter
   if(mode == FM) { ; } else  // constant level, no AGC needed
 #ifdef FAST_AGC
   if(agc == 2) {
-    ac = process_agc(ac) >> 2;
+    ac = process_agc(ac) >> 3;
   } else if(agc == 1){
     ac = process_agc_fast(ac) >> 4; sr = 4;  // this AGC does not attenuate, hence needs more headroom
 #else
@@ -2920,7 +2941,7 @@ inline int16_t slow_dsp(int16_t ac)
     else
       ac = ac << (volume-13);
   }
-  if(agc || mode == FM) ac = min(max(ac, -480), 480);  // prevents overflow in filter
+  ac = min(max(ac, -290), 290);  // filter stages have a worst-case gain of 3.5 and wrap around above 1023
   if(nr) ac = process_nr(ac);
 
 //  if(filt) ac = filt_var(ac) << 2;
