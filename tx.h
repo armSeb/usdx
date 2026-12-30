@@ -35,13 +35,16 @@ inline void _vox(bool trigger)
   }
 }
 
-#define F_SAMP_TX 4800 //4810 //4805 // 4402 // (Design) ADC sample-rate; is best a multiple of _UA and fits exactly in OCR2A = ((F_CPU / 64) / F_SAMP_TX) - 1 , should not exceed CPU utilization
+// The faster the microphone is sampled, the less high notes fold back as false ("metallic") tones. SSB is limited by the CPU (about 85% load).
+#define F_SAMP_TX_CW 4800   // sidetone only
+#define F_SAMP_TX_FM 7800   // FM and AM: 7812Hz in practice
+#define F_SAMP_TX 6000 //4810 //4805 // 4402 // (Design) ADC sample-rate; is best a multiple of _UA and fits exactly in OCR2A = ((F_CPU / 64) / F_SAMP_TX) - 1 , should not exceed CPU utilization
 #if(F_MCU != 20000000)
-const int16_t _F_SAMP_TX = (F_MCU * 4800LL / 20000000);  // Actual ADC sample-rate; used for phase calculations
+const int16_t _F_SAMP_TX = (F_MCU * (int64_t)F_SAMP_TX / 20000000);  // Actual ADC sample-rate; used for phase calculations
 #else
 #define _F_SAMP_TX  F_SAMP_TX
 #endif
-#define _UA  600 //=(_FSAMP_TX)/8 //(_F_SAMP_TX)      //360  // unit angle; integer representation of one full circle turn or 2pi radials or 360 degrees, should be a integer divider of F_SAMP_TX and maximized to have higest precision
+#define _UA  600 //=(_FSAMP_TX)/10 //(_F_SAMP_TX)      //360  // unit angle; integer representation of one full circle turn or 2pi radials or 360 degrees, should be a integer divider of F_SAMP_TX and maximized to have higest precision
 #define MAX_DP  ((filt == 0) ? _UA : (filt == 3) ? _UA/4 : _UA/2)     //(_UA/2) // the occupied SSB bandwidth can be further reduced by restricting the maximum phase change (set MAX_DP to _UA/2).
 #define CARRIER_COMPLETELY_OFF_ON_LOW  1    // disable oscillator on low amplitudes, to prevent potential unwanted biasing/leakage through PA circuit
 
@@ -90,7 +93,7 @@ inline int16_t ssb(int16_t in)
     _amp = min(_amp, 0xffffU >> drive) << drive;  // prevents overflow
     _amp = ((uint32_t)_amp * alc) >> 8;
     if(_amp > ALC_LEVEL){ if(alc > 8) alc -= (alc >> 3) + 1; alc_cnt = 0; }       // fast attack
-    else if(++alc_cnt == 48){ alc_cnt = 0; if(alc < 255) alc += (alc >> 5) + 1; if(alc < 8) alc = 255; }  // slow decay
+    else if(++alc_cnt == 60){ alc_cnt = 0; if(alc < 255) alc += (alc >> 5) + 1; if(alc < 8) alc = 255; }  // slow decay
   }
   _amp = ((_amp > 255) || (drive == 8)) ? 255 : _amp; // clip or when drive=8 use max output
   amp = (tx) ? lut[_amp] : 0;
@@ -125,8 +128,8 @@ static int16_t _adc;
 
 #ifdef TX_REVERB
 volatile uint8_t reverb = 0;           // 0 = off, 1..4 = reverb level
-#define REV_N1 179                     // two comb filters with different delays (37ms, 29ms)
-#define REV_N2 139
+#define REV_N1 145                     // two comb filters with different delays (37ms, 29ms in FM and AM; 48ms, 38ms in SSB)
+#define REV_N2 113
 static int8_t rev1[REV_N1], rev2[REV_N2];
 inline int8_t rev_comb(int8_t* p, int16_t x)  // returns delayed sample, stores input + 5/8 of the delayed sample
 {
@@ -138,13 +141,19 @@ inline int8_t rev_comb(int8_t* p, int16_t x)  // returns delayed sample, stores 
 inline int16_t mic_reverb(int16_t in)  // in: sum of 4 ADC samples (0..4092)
 {
   if(!reverb) return in;
-  static int16_t dc; static uint8_t n1, n2;
-  int16_t x = in - 2048 - (dc >> 4); dc += x;  // high-pass (48Hz)
-  x >>= 2;
-  int16_t wet = rev_comb(&rev1[n1], x) - rev_comb(&rev2[n2], x);
-  if(++n1 == REV_N1) n1 = 0;
-  if(++n2 == REV_N2) n2 = 0;
-  in += (wet * reverb) >> 1;
+  static int16_t dc, x1, wet, wet1; static uint8_t n1, n2; static bool odd;
+  odd = !odd;
+  if(odd){                             // the echo runs at half the sample-rate, this saves RAM and CPU time
+    x1 = in; wet1 = wet;
+  } else {
+    int16_t x = ((in + x1) >> 1) - 2048 - (dc >> 4); dc += x;  // high-pass
+    x >>= 2;
+    wet = rev_comb(&rev1[n1], x) - rev_comb(&rev2[n2], x);
+    if(++n1 == REV_N1) n1 = 0;
+    if(++n2 == REV_N2) n2 = 0;
+    wet1 = (wet1 + wet) >> 1;          // interpolate
+  }
+  in += (wet1 * reverb) >> 1;
   return min(max(in, 0), 4092);
 }
 #else
@@ -155,10 +164,10 @@ volatile uint8_t roger = 0;            // roger beep enabled
 volatile uint8_t beep = 0;             // 0 = microphone, 1 = 800Hz, 2 = 1200Hz
 int8_t beep_sample()
 {
-  static const int8_t t1[] = { 0, 87, 87, 0, -87, -87 }, t2[] = { 0, 100, 0, -100 };  // sine wave at 1/6, 1/4 of the sample-rate
-  static uint8_t n;
-  if(++n >= ((beep == 1) ? 6 : 4)) n = 0;
-  return (beep == 1) ? t1[n] : t2[n];
+  static int8_t p;                     // phase, 256 = 360 degrees
+  uint8_t d = (mode >= FM) ? 256L * 800 / F_SAMP_TX_FM : 256L * 800 / F_SAMP_TX;
+  p += (beep == 1) ? d : d + (d >> 1);
+  return (p * (128 - abs(p))) / 41;    // sine wave approximation, amplitude 100
 }
 inline int16_t mic_fx(int16_t in)
 {
@@ -205,7 +214,7 @@ volatile int8_t p_sin = 0;     // initialized with A*sin(0) = 0
 volatile int8_t n_cos = 448/4; // initialized with A*cos(t) = A
 inline void process_minsky() // Minsky circle sample [source: https://www.cl.cam.ac.uk/~am21/hakmemc.html, ITEM 149]: p_sin+=n_cos*2*PI*f/fs; n_cos-=p_sin*2*PI*f/fs;
 {
-  int8_t alpha127 = tones[cw_tone]/*cw_offset*/ * 798 / _F_SAMP_TX;  // alpha = f_tone * 2 * pi / fs
+  int8_t alpha127 = tones[cw_tone]/*cw_offset*/ * 798 / (F_MCU / 1000 * F_SAMP_TX_CW / 20000);  // alpha = f_tone * 2 * pi / fs
   p_sin += alpha127 * n_cos / 127;
   n_cos -= alpha127 * p_sin / 127;
 }
@@ -246,21 +255,22 @@ void dsp_tx_am()
 }
 
 volatile uint8_t fm_gain = 3;         // microphone gain for FM (6dB steps), independent of TX Drive
-inline int16_t fm_mod(int16_t in)  // in: microphone sample (12 bits), returns frequency deviation in Hz
+inline int16_t FAST fm_mod(int16_t in)  // in: microphone sample (12 bits), returns frequency deviation in Hz
 {
-  static int16_t dc, z1;
-  dc += (in * 4 - dc) >> 3;            // remove DC (95Hz high-pass), otherwise microphone bias shifts the carrier
+  static int16_t dc, z1, lp;
+  dc += (in * 4 - dc) >> 4;            // remove DC (78Hz high-pass), otherwise microphone bias shifts the carrier
   in -= dc >> 2;
-  int16_t ac = in * 3 - z1 * 2; z1 = in; // pre-emphasis: +3dB at 300Hz, +10dB at 1kHz, +14dB at 2kHz
+  int16_t ac = in + (int16_t)((in - z1) * 7) / 2; z1 = in; // pre-emphasis: +3dB at 300Hz, +10dB at 1kHz, +15dB at 2kHz
+  lp += ((ac - lp) >> 1) + ((ac - lp) >> 3); ac = lp;  // low-pass: takes the hiss of "s" sounds down
   static uint8_t g = 64, cnt, hold; static int16_t pk;  // automatic gain: full deviation on normal speech, without crushing loud speech
   int32_t y = (int32_t)ac * g;
   uint8_t sh = fm_gain + 2;
   y = (sh < 8) ? y >> (8 - sh) : y << (sh - 8);
   int16_t df = min(max(y, -FM_DEV), FM_DEV);  // deviation limiter
-  if(df != y){ if(g > 8) g -= (g >> 4) + 1; cnt = 0; }          // fast attack (few ms)
+  if(df != y){ if(g > 8) g -= (g >> 5) + 1; cnt = 0; }          // fast attack (few ms)
   else {
     pk = max(pk, abs(df));
-    if(++cnt == 32){ cnt = 0;            // slow release (0.4s) while speaking; in pauses the gain is (almost) kept, otherwise the background noise comes up
+    if(++cnt == 52){ cnt = 0;            // slow release (0.4s) while speaking; in pauses the gain is (almost) kept, otherwise the background noise comes up
       if((pk > FM_DEV / 6) || (++hold == 32)){ hold = 0; g = min(g + (g >> 5) + 1, 255); }
       pk = 0; }
   }

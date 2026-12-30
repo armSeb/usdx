@@ -131,10 +131,11 @@ public:
   #define FAST __attribute__((optimize("Ofast")))
 
   volatile uint32_t fxtal = F_XTAL;
-  inline void FAST freq_calc_fast(int16_t df)  // note: relies on cached variables: _msb128, _msa128min512, _div, _fout, fxtal
+  volatile uint32_t _df_mul;  // PLL steps per Hz, 1024 times enlarged: a 32-bit multiplication instead of a slow 64-bit division
+  inline void FAST freq_calc_fast(int16_t df)  // note: relies on cached variables: _msb128, _msa128min512, _df_mul
   {
     #define _MSC  0x10000
-    uint32_t msb128 = _msb128 + ((int64_t)(_div * (int32_t)df) * _MSC * 128) / fxtal;
+    uint32_t msb128 = _msb128 + (((int32_t)_df_mul * df) >> 10);
 
     uint16_t msp1 = _msa128min512 + msb128 / _MSC; // = 128 * _msa + msb128 / _MSC - 512;
     uint16_t msp2 = msb128; // = msb128 % _MSC;  assuming MSC is covering exact uint16_t so the mod operation can dissapear (and the upper BB2 byte) // = msb128 - msb128/_MSC * _MSC;
@@ -221,6 +222,7 @@ public:
       _div = d;
       _msa128min512 = fvcoa / fxtal * 128 - 512;
       _msb128=((uint64_t)(fvcoa % fxtal)*_MSC*128) / fxtal;
+      _df_mul = ((uint64_t)d * _MSC * 128 * 1024) / fxtal;
   }
 
   void freqb(uint32_t fout){  // Set a CLK2 to fout Hz (on PLLB)
