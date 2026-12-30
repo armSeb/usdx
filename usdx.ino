@@ -58,7 +58,8 @@
 #define RX_IF_AM       800   // AM carrier position in Hz (LO = freq - RX_IF_AM)
 #define RX_IF_FM       500   // FM carrier position in Hz (LO = freq - RX_IF_FM)
 #define RX_AC_EQ         1   // FM RX: compensates the high-pass of the ADC coupling (0.1uF into 10k||10k = 318Hz); disable when your hardware is DC-coupled
-#define FM_DEEMPH        0   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
+#define FM_OFFSET_METER  1   // FM RX: S-meter mode "Custom" shows the measured carrier position in Hz (RX_IF_FM = on frequency)
+#define FM_DEEMPH        1   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
 #define FM_DEV        3000   // FM TX: maximum deviation in Hz (CB standard: 2000); TX Drive sets the maximum microphone gain
 #define SSB_FLAT_FILT    1   // Flat (0.5dB Chebyshev) SSB filters instead of the original ones that emphasize 1.5..2.5kHz
 #define TX_SSB_CORDIC    1   // SSB TX: exact phase/magnitude without 16-bit overflow on loud audio (original arctan3 overflows as soon as mic level exceeds approx. -10dBFS)
@@ -2884,6 +2885,7 @@ volatile int16_t i, q;
 // CORDIC (vectoring) is used to obtain magnitude (AM) and phase (FM) with shifts and additions only.
 #define _CORDIC(k, a)  { int16_t t = i; if(q >= 0){ i += q >> k; q -= t >> k; ph += a; } else { i -= q >> k; q += t >> k; ph -= a; } }
 static int16_t rx_level;
+volatile int16_t fm_off = 0;       // measured carrier position, average of 256 samples; unit 0.477Hz
 inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additional bit of resolution
 {
   rx_level = (abs(i) + abs(q)) >> ((mode == AM) ? 1 : 0);  // carrier level for S-meter/squelch; average is 1.27 * magnitude, as for SSB
@@ -2911,6 +2913,10 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
     static uint16_t ph1;
     ac = (int16_t)(ph - ph1) >> 2;  // frequency = phase difference
     ph1 = ph;
+#ifdef FM_OFFSET_METER
+    static int32_t sum; static uint8_t n;
+    sum += ac; if(++n == 0){ fm_off = sum >> 8; sum = 0; }
+#endif
     ac -= (int16_t)(dc >> 5); dc += ac;  // remove IF and tuning offset
     static int16_t lp;
     lp += (ac - lp) >> FM_DEEMPH;  // de-emphasis
@@ -2949,10 +2955,11 @@ inline int16_t slow_dsp(int16_t ac)
 
 //  if(filt) ac = filt_var(ac) << 2;
   if(filt) ac = filt_var(ac);
+  // from here the audio has 2 additional bits of resolution, these are used by the noise-shaper in the output stage
   if(agc || mode == FM){
-    int8_t sh = 16 - sr - volume;
-    if(sh > 0) ac = (ac + (1 << (sh - 1))) >> sh; else ac = ac << -sh;
-  }
+    int8_t sh = 14 - sr - volume;
+    if(sh > 0) ac = (ac + (1 << (sh - 1))) >> sh; else ac = min(max(ac, -(2000 >> -sh)), 2000 >> -sh) << -sh;
+  } else ac = min(max(ac, -500), 500) << 2;
 /*
   if(mode == CW){
     if(cwdec){  // CW decoder enabled?
@@ -2965,7 +2972,7 @@ inline int16_t slow_dsp(int16_t ac)
     }
   }*/
 #ifdef CW_DECODER
-  if(!(absavg256cnt % 64)){ _amp32 = amp32; amp32 = 0; } else amp32 += abs(ac);
+  if(!(absavg256cnt % 64)){ _amp32 = amp32; amp32 = 0; } else amp32 += abs(ac) >> 2;
 #endif  //CW_DECODER
   //if(!(absavg256cnt--)){ _absavg256 = absavg256; absavg256 = 0; } else absavg256 += abs(ac);  //hack
   
@@ -2975,7 +2982,7 @@ inline int16_t slow_dsp(int16_t ac)
   //dc = (15*dc + (ac - dc))/16;
   //ac = ac - dc;    // DC decoupling
 
-  ac = min(max(ac, -512), 511);
+  ac = min(max(ac, -2000), 2000);  // output stage has a gain of 16
   //ac = min(max(ac, -128), 127);
 #ifdef QCX
   if(!dsp_cap) return 0;  // in QCX-SSB mode (no DSP), slow_dsp() should return 0 (in order to prevent upsampling filter to generate audio)
@@ -3081,7 +3088,7 @@ void process(int16_t i_ac2, int16_t q_ac2)
 #ifdef CAT_STREAMING
   //UCSR0B &= ~(TXCIE0);  // disable USART TX interrupts
   //while (!( UCSR0A & (1<<UDRE0)));  // wait for empty buffer
-  if(cat_streaming){ uint8_t out = ac3 + 128; if(out == ';') out++; Serial.write(out); }  //UDR0 = (uint8_t)(ac3 + 128);   // from:  https://www.xanthium.in/how-to-avr-atmega328p-microcontroller-usart-uart-embedded-programming-avrgcc
+  if(cat_streaming){ uint8_t out = (ac3 >> 2) + 128; if(out == ';') out++; Serial.write(out); }  //UDR0 = (uint8_t)(ac3 + 128);   // from:  https://www.xanthium.in/how-to-avr-atmega328p-microcontroller-usart-uart-embedded-programming-avrgcc
 #endif // CAT_STREAMING
 #ifdef AF_OUT
   static int16_t ozd1, ozd2;  // Output stage
@@ -3213,7 +3220,10 @@ inline int16_t sdr_rx_common_i()
   if(_init){ ocomb=0; ozi1 = 0; ozi2 = 0; } // hack
   ozi2 = ozi1 + ozi2;          // Integrator section
   ozi1 = ocomb + ozi1;
-  OCR1AL = min(max((ozi2>>5) + 128, 0), 255);
+  static uint8_t ne;           // first order noise-shaping: carry the rounding error of the 8-bit PWM to the next sample
+  int16_t o = ozi2 + ne;
+  ne = o & 0x7f;
+  OCR1AL = min(max((o >> 7) + 128, 0), 255);
 #endif // AF_OUT
   return ac;
 }
@@ -3850,7 +3860,10 @@ int16_t smeter(int16_t ref = 0)
     }
 #ifdef S_CUSTOM
     if(smode == 6){ // s_custom (currently AGC value)
-      lcd.setCursor(12, 0); lcd.print((int16_t)centiGain); lcd.print("  ");
+#ifdef FM_OFFSET_METER
+      if(mode == FM){ noInterrupts(); int16_t off = fm_off; interrupts(); lcd.setCursor(11, 0); lcd.print(off / 2); lcd.print("   "); } else  // carrier position in Hz
+#endif
+      { lcd.setCursor(12, 0); lcd.print((int16_t)centiGain); lcd.print("  "); }
     }
 #endif
 #ifdef CW_DECODER
@@ -5278,6 +5291,7 @@ void setup()
   rit = false;  // disable RIT
   freq = vfo[vfosel%2];
   mode = vfomode[vfosel%2];
+  if(mode == CW){ if(filt < 4) filt = 4; } else if(filt > 3) filt = 0;  // filter from EEPROM must fit to mode
 
 #ifdef TX_ENABLE
   build_lut();
@@ -5609,6 +5623,7 @@ void loop()
           // make more generic: 
           if(mode != CW) stepsize = STEP_1k; else stepsize = STEP_500;
           if(mode == CW) { filt = 4; nr = 0; } else filt = 0;
+          paramAction(SAVE, FILTER);  // otherwise the previous filter (possibly a narrow CW filter) returns after power-on
         }
         change = true;
         break;
@@ -5753,6 +5768,7 @@ void loop()
           // make more generic: 
           if(mode != CW) stepsize = STEP_1k; else stepsize = STEP_500;
           if(mode == CW) { filt = 4; nr = 0; } else filt = 0;
+          paramAction(SAVE, FILTER);  // otherwise the previous filter (possibly a narrow CW filter) returns after power-on
         }
         if(menu == BAND){
           change = true;
@@ -5764,6 +5780,7 @@ void loop()
           // make more generic: 
           if(mode != CW) stepsize = STEP_1k; else stepsize = STEP_500;
           if(mode == CW) { filt = 4; nr = 0; } else filt = 0;
+          paramAction(SAVE, FILTER);  // otherwise the previous filter (possibly a narrow CW filter) returns after power-on
           change = true;
         }
 #ifdef RIT_ENABLE
