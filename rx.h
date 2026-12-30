@@ -31,7 +31,11 @@ volatile uint8_t _init = 0;
 static int16_t gain = 1024;
 inline int16_t process_agc_fast(int16_t in)
 {
-  int16_t out = (gain >= 1024) ? (gain >> 10) * in : in;
+  int16_t out = in;
+  if(gain >= 1024){
+    int32_t l = (int32_t)(gain >> 10) * in;
+    out = (l > INT16_MAX) ? INT16_MAX : (l < -INT16_MAX) ? -INT16_MAX : l;  // saturate instead of wrap-around on sudden strong signals
+  }
   int16_t accum = (1 - abs(out >> 10));
   if((INT16_MAX - gain) > accum) gain = gain + accum;
   if(gain < 1) gain = 1;

@@ -99,7 +99,10 @@ void ptt_poll()  // transmits as long as PTT (or the straight key) is pressed
 #ifdef CW_MESSAGE
   cw_msg_event = 0;  // clear cw message event
 #endif //CW_MESSAGE
-  switch_rxtx(1);
+#ifdef SWR_METER
+  stimer = millis() + 300;  // the SWR measurement takes 40ms: not during CW elements, these would get longer
+#endif
+  switch_rxtx((mode <= USB) ? 2 : 1);  // SSB: 2 lets the noise gate switch the carrier off at the first sample without voice
   do {
     wdt_reset();
     delay((mode == CW) ? 10 : 100);  // keep the tx keyed for a while before sensing (helps against RFI issues on DAH/DAH line)

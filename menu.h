@@ -24,8 +24,8 @@ void process_encoder_tuning_step(int8_t steps)
 {
   int32_t stepval = stepsizes[stepsize];
   if(rit){
-    rit += steps * stepval;
-    rit = max(-9999, min(9999, rit));
+    int32_t r = rit + steps * stepval;  // 32 bits: large steps do not fit in rit
+    rit = max(-9999, min(9999, r));
   } else {
     freq += steps * stepval;
     freq = max(1, min(999999999, freq));
@@ -176,7 +176,7 @@ void actionCommon(uint8_t action, uint8_t *ptr, uint8_t size){
       eeprom_read_block((void *)ptr, (const void *)eeprom_addr, size);
       break;
     case SAVE:
-      eeprom_write_block((const void *)ptr, (void *)eeprom_addr, size);
+      eeprom_update_block((const void *)ptr, (void *)eeprom_addr, size);
       break;
     case SKIP:
       break;
@@ -296,11 +296,17 @@ const char* agc_label[] = { "OFF", "Fast", "Slow" };
 
 enum params_t {_NULL, VOLUME, SQUELCH, MODE, FILTER, BAND, STEP, VFOSEL, RIT, AGC, NR, ATT, ATT2, SMETER, SWRMETER, CWDEC, CWTONE, CWOFF, SEMIQSK, KEY_WPM, KEY_MODE, KEY_PIN, KEY_TX, VOX, VOXGAIN, DRIVE, TXDELAY, MOX, REVERB, FMGAIN, ROGER, FMTREB, FMATT, CWINTERVAL, CWMSG1, CWMSG2, CWMSG3, CWMSG4, CWMSG5, CWMSG6, PWM_MIN, PWM_MAX, SIFXTAL, IQ_ADJ, CALIB, SR, CPULOAD, PARAM_A, PARAM_B, PARAM_C, BACKL, FREQA, FREQB, MODEA, MODEB, VERS, ALL=0xff};
 
+// 8-bit parameter with values 0.._max; the shorter list of arguments saves flash
+void param8(uint8_t action, volatile uint8_t& value, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray[], uint8_t _max)
+{
+  paramAction(action, value, menuid, label, enumArray, 0, _max, false);
+}
+
 // parameters stored at the end of the EEPROM, so that all other settings keep their position (no reset of settings)
 void extraParam(uint8_t action, volatile uint8_t& value, uint8_t pos, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray[], uint8_t _max, uint8_t _default)
 {
   uint8_t* p = (uint8_t*)E2END - pos;
-  if(action == SAVE) eeprom_write_byte(p, value);
+  if(action == SAVE) eeprom_update_byte(p, value);
   else if(action == LOAD){ value = eeprom_read_byte(p); if(value > _max) value = _default; }
   else if(action != SKIP) paramAction(action, value, menuid, label, enumArray, 0, _max, false);
 }
@@ -315,49 +321,49 @@ int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
 
   switch(id){    // Visible parameters
     case VOLUME:  paramAction(action, volume, 0x11, F("Volume"), NULL, -1, 16, false); break;
-    case SQUELCH: paramAction(action, squelch_level, 0x12, F("SQL Level"), NULL, 0, 10, false); break;
-    case MODE:    paramAction(action, mode, 0x13, F("Mode"), mode_label, 0, _N(mode_label) - 1, false); break;
-    case FILTER:  paramAction(action, filt, 0x14, F("Filter BW"), filt_label, 0, _N(filt_label) - 1, false); break;
-    case BAND:    paramAction(action, bandval, 0x15, F("Band"), band_label, 0, _N(band_label) - 1, false); break;
-    case STEP:    paramAction(action, stepsize, 0x16, F("Tune Rate"), stepsize_label, 0, _N(stepsize_label) - 1, false); break;
-    case VFOSEL:  paramAction(action, vfosel, 0x17, F("VFO Mode"), vfosel_label, 0, _N(vfosel_label) - 1, false); break;
+    case SQUELCH: param8(action, squelch_level, 0x12, F("SQL Level"), NULL, 10); break;
+    case MODE:    param8(action, mode, 0x13, F("Mode"), mode_label, _N(mode_label) - 1); break;
+    case FILTER:  param8(action, filt, 0x14, F("Filter BW"), filt_label, _N(filt_label) - 1); break;
+    case BAND:    param8(action, bandval, 0x15, F("Band"), band_label, _N(band_label) - 1); break;
+    case STEP:    param8(action, stepsize, 0x16, F("Tune Rate"), stepsize_label, _N(stepsize_label) - 1); break;
+    case VFOSEL:  param8(action, vfosel, 0x17, F("VFO Mode"), vfosel_label, _N(vfosel_label) - 1); break;
 #ifdef RIT_ENABLE
     case RIT:     paramAction(action, rit, 0x18, F("RIT"), offon_label, 0, 1, false); break;
 #endif
 #ifdef FAST_AGC
-    case AGC:     paramAction(action, agc, 0x19, F("AGC"), agc_label, 0, _N(agc_label) - 1, false); break;
+    case AGC:     param8(action, agc, 0x19, F("AGC"), agc_label, _N(agc_label) - 1); break;
 #else
-    case AGC:     paramAction(action, agc, 0x19, F("AGC"), offon_label, 0, 1, false); break;
+    case AGC:     param8(action, agc, 0x19, F("AGC"), offon_label, 1); break;
 #endif // FAST_AGC
-    case NR:      paramAction(action, nr, 0x1A, F("NR"), NULL, 0, 8, false); break;
-    case ATT:     paramAction(action, att, 0x1B, F("ATT"), att_label, 0, 7, false); break;
-    case ATT2:    paramAction(action, att2, 0x1C, F("ATT2"), NULL, 0, 16, false); break;
-    case SMETER:  paramAction(action, smode, 0x1D, F("S-meter"), smode_label, 0, _N(smode_label) - 1, false); break;
+    case NR:      param8(action, nr, 0x1A, F("NR"), NULL, 8); break;
+    case ATT:     param8(action, att, 0x1B, F("ATT"), att_label, 7); break;
+    case ATT2:    param8(action, att2, 0x1C, F("ATT2"), NULL, 16); break;
+    case SMETER:  param8(action, smode, 0x1D, F("S-meter"), smode_label, _N(smode_label) - 1); break;
 #ifdef SWR_METER
-    case SWRMETER:  paramAction(action, swrmeter, 0x1E, F("SWR Meter"), swr_label, 0, _N(swr_label) - 1, false); break;
+    case SWRMETER:  param8(action, swrmeter, 0x1E, F("SWR Meter"), swr_label, _N(swr_label) - 1); break;
 #endif
 #ifdef CW_DECODER
-    case CWDEC:   paramAction(action, cwdec, 0x21, F("CW Decoder"), offon_label, 0, 1, false); break;
+    case CWDEC:   param8(action, cwdec, 0x21, F("CW Decoder"), offon_label, 1); break;
 #endif
 #ifdef QCX
     case CWOFF:   paramAction(action, cw_offset, 0x23, F("CW Offset"), NULL, 300, 2000, false); break;
 #endif
 #ifdef SEMI_QSK
-    case SEMIQSK: paramAction(action, semi_qsk,  0x24, F("Semi QSK"), offon_label, 0, 1, false); break;
+    case SEMIQSK: param8(action, semi_qsk,  0x24, F("Semi QSK"), offon_label, 1); break;
 #endif
 #if defined(KEYER) || defined(CW_MESSAGE)
     case KEY_WPM:  paramAction(action, keyer_speed, 0x25, F("Keyer Speed"), NULL, 1, 60, false); break;
 #endif
 #ifdef KEYER
-    case KEY_MODE: paramAction(action, keyer_mode,  0x26, F("Keyer Mode"), keyer_mode_label, 0, 2, false); break;
-    case KEY_PIN:  paramAction(action, keyer_swap,  0x27, F("Keyer Swap"), offon_label, 0, 1, false); break;
+    case KEY_MODE: param8(action, keyer_mode,  0x26, F("Keyer Mode"), keyer_mode_label, 2); break;
+    case KEY_PIN:  param8(action, keyer_swap,  0x27, F("Keyer Swap"), offon_label, 1); break;
 #endif
-    case KEY_TX:   paramAction(action, practice,    0x28, F("Practice"), offon_label, 0, 1, false); break;
+    case KEY_TX:   param8(action, practice,    0x28, F("Practice"), offon_label, 1); break;
 #ifdef VOX_ENABLE
-    case VOX:     paramAction(action, vox,        0x31, F("VOX"), offon_label, 0, 1, false); break;
-    case VOXGAIN: paramAction(action, vox_thresh, 0x32, F("Noise Gate"), NULL, 0, 255, false); break;
+    case VOX:     param8(action, vox,        0x31, F("VOX"), offon_label, 1); break;
+    case VOXGAIN: param8(action, vox_thresh, 0x32, F("Noise Gate"), NULL, 255); break;
 #endif
-    case DRIVE:   paramAction(action, drive,   0x33, F("TX Drive"), NULL, 0, 8, false); break;
+    case DRIVE:   param8(action, drive,   0x33, F("TX Drive"), NULL, 8); break;
 #ifdef TX_DELAY
     case TXDELAY: paramAction(action, txdelay, 0x34, F("TX Delay"), NULL, 0, 255, false); break;
 #endif
@@ -389,7 +395,7 @@ int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
     case PWM_MIN: paramAction(action, pwm_min, 0x81, F("PA Bias min"), NULL, 0, pwm_max - 1, false); break;
     case PWM_MAX: paramAction(action, pwm_max, 0x82, F("PA Bias max"), NULL, pwm_min, 255, false); break;
     case SIFXTAL: paramAction(action, si5351.fxtal, 0x83, F("Ref freq"), NULL, 14000000, 28000000, false); break;
-    case IQ_ADJ:  paramAction(action, rx_ph_q, 0x84, F("IQ Phase"), NULL, 0, 180, false); break;
+    case IQ_ADJ:  param8(action, rx_ph_q, 0x84, F("IQ Phase"), NULL, 180); break;
 #ifdef CAL_IQ
     case CALIB:   if(dsp_cap != SDR) paramAction(action, cal_iq_dummy, 0x85, F("IQ Test/Cal."), NULL, 0, 0, false); break;
 #endif
@@ -400,13 +406,13 @@ int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
     case PARAM_B: paramAction(action, param_b, 0x94, F("Param B"), NULL, INT16_MIN, INT16_MAX, false); break;
     case PARAM_C: paramAction(action, param_c, 0x95, F("Param C"), NULL, INT16_MIN, INT16_MAX, false); break;
 #endif
-    case BACKL:   paramAction(action, backlight, 0xA1, F("Backlight"), offon_label, 0, 1, false); break;   // workaround for varying N_PARAM and not being able to overflowing default cases properly
+    case BACKL:   param8(action, backlight, 0xA1, F("Backlight"), offon_label, 1); break;   // workaround for varying N_PARAM and not being able to overflowing default cases properly
     // Invisible parameters
     case FREQA:   paramAction(action, vfo[VFOA], 0, NULL, NULL, 0, 0, false); break;
     case FREQB:   paramAction(action, vfo[VFOB], 0, NULL, NULL, 0, 0, false); break;
-    case MODEA:   paramAction(action, vfomode[VFOA], 0, NULL, NULL, 0, 0, false); break;
-    case MODEB:   paramAction(action, vfomode[VFOB], 0, NULL, NULL, 0, 0, false); break;
-    case VERS:    paramAction(action, eeprom_version, 0, NULL, NULL, 0, 0, false); break;
+    case MODEA:   param8(action, vfomode[VFOA], 0, NULL, NULL, 0); break;
+    case MODEB:   param8(action, vfomode[VFOB], 0, NULL, NULL, 0); break;
+    case VERS:    param8(action, eeprom_version, 0, NULL, NULL, 0); break;
 
     // Non-parameters
     case _NULL:   menumode = 0; show_banner(); change = true; break;

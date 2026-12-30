@@ -198,8 +198,9 @@ void switch_rxtx(uint8_t tx_enable){
 #ifdef KEY_CLICK
       if(OCR1BL != 0) {
        for(uint16_t i = 0; i != 31; i++) {   // ramp down of amplitude: soft falling edge to prevent key clicks
-         OCR1BL = lut[pgm_read_byte_near(&ramp[i])];
-          delayMicroseconds(60);
+         uint8_t a = lut[pgm_read_byte_near(&ramp[i])];
+         if(a < OCR1BL) OCR1BL = a;           // start at the present amplitude: a burst at full power otherwise (AM, SSB)
+         delayMicroseconds(60);
        }
       }
 #endif //KEY_CLICK

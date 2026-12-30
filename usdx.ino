@@ -152,7 +152,7 @@ void setup()
 
 #ifdef KEYER
   keyerState = IDLE;
-  keyerControl = IAMBICB;      // Or 0 for IAMBICA
+  keyerControl = (keyer_mode) ? IAMBICB : IAMBICA;  // as set in the menu
   loadWPM(keyer_speed);        // Fix speed at 15 WPM
 #endif //KEYER
 
@@ -161,7 +161,7 @@ void setup()
 
 uint8_t band_of(uint8_t f)  // band number of a frequency in MHz
 {
-  static const uint8_t limits[] PROGMEM = { 2, 4, 6, 8, 12, 16, 20, 22, 26, 27, 32 };
+  static const uint8_t limits[] PROGMEM = { 2, 4, 6, 8, 12, 16, 20, 22, 25, 27, 32 };
   uint8_t b = 0;
   while((b != sizeof(limits)) && (f > pgm_read_byte(&limits[b]))) b++;
   return b;
@@ -229,11 +229,9 @@ void loop()
 #ifdef CW_DECODER
     if(cw_event) show_decoded_cw(); else
 #endif
-    if((!semi_qsk_timeout) && (!vox_tx)){
-      smeter();
-      process_squelch();
-    }
+    if((!semi_qsk_timeout) && (!vox_tx)) smeter();
   }
+  if((!semi_qsk_timeout) && (!vox_tx)) process_squelch();  // also in the menu, so that a new level can be heard
 
 #ifdef KEYER
   if(mode == CW && keyer_mode != SINGLE) keyer_poll(); else
