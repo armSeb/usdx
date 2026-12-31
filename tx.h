@@ -250,6 +250,7 @@ void dsp_tx_cw()
   OCR1AL = (p_sin >> (16 - volume)) + 128;
 }
 
+volatile uint8_t am_carrier = 8;      // AM carrier level in steps of 1/16 of the maximum amplitude; 8 = half amplitude, leaves room for 100% modulation
 void dsp_tx_am()
 { // jitter dependent things first
   ADCSRA |= (1 << ADSC);    // start next ADC conversion (trigger ADC interrupt if ADIE flag is set)
@@ -257,9 +258,8 @@ void dsp_tx_am()
   int16_t adc = mic_fx(ADC * 4) / 4 - 512; // current ADC sample 10-bits analog input, NOTE: first ADCL, then ADCH
   int16_t in = (adc >> MIC_ATTEN);
   in = in << (drive-4);
-  #define AM_BASE 32
-  in=max(0, min(255, (in + AM_BASE)));
-  amp=in;// lut[in];
+  in = max(0, min(255, in + am_carrier * 16));
+  amp = lut[in];                       // stays between PA Bias min and max
 }
 
 volatile uint8_t fm_gain = 3;         // microphone gain for FM (6dB steps), independent of TX Drive
