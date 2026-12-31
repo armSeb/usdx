@@ -135,6 +135,7 @@ static int16_t _adc;
 volatile uint8_t reverb = 0;           // 0 = off, 1..4 = reverb level
 #define REV_N1 145                     // two comb filters with different delays (37ms, 29ms)
 #define REV_N2 113
+#define REV_GAIN(r)  (3 * (r))         // echo level
 static int8_t rev1[REV_N1], rev2[REV_N2];
 inline int8_t rev_comb(int8_t* p, int16_t x)  // returns delayed sample, stores input + 5/8 of the delayed sample
 {
@@ -143,35 +144,38 @@ inline int8_t rev_comb(int8_t* p, int16_t x)  // returns delayed sample, stores 
   *p = min(max(x, -127), 127);
   return c;
 }
-inline int16_t mic_reverb(int16_t in)  // in: sum of 4 ADC samples (0..4092)
+inline int16_t mic_reverb(int16_t in)  // in: sum of 4 ADC samples (0..4092); returns the echo only
 {
-  if(!reverb) return in;
-  static int16_t dc, x1, wet, wet1; static uint8_t n1, n2; static bool odd;
+  if(!reverb) return 0;
+  static int16_t dc, x1, x2, wet, wet1, y1; static uint8_t n1, n2; static bool odd;
   odd = !odd;
   if(odd){                             // the echo runs at half the sample-rate, this saves RAM and CPU time
     x1 = in; wet1 = wet;
   } else {
     int16_t x = ((in + x1) >> 1) - 2048 - (dc >> 4); dc += x;  // high-pass
     x >>= 2;
-    wet = rev_comb(&rev1[n1], x) - rev_comb(&rev2[n2], x);
+    int16_t y = (x + x2) >> 1; x2 = x; // low-pass: notes above 2kHz fold back at this sample-rate ("metallic")
+    int16_t w = rev_comb(&rev1[n1], y) - rev_comb(&rev2[n2], y);
     if(++n1 == REV_N1) n1 = 0;
     if(++n2 == REV_N2) n2 = 0;
-    wet1 = (wet1 + wet) >> 1;          // interpolate
+    wet1 = (wet + w) >> 1;             // interpolate
+    wet = w;
   }
-  in += (wet1 * reverb) >> 1;
-  return min(max(in, 0), 4092);
+  int16_t y = wet1 + y1; y1 = wet1;    // low-pass: removes the mirror tones of the half sample-rate
+  return (int16_t)(y * REV_GAIN(reverb)) >> 3;
 }
 #else
-#define mic_reverb(x)  (x)
+#define mic_reverb(x)  0
 #endif //TX_REVERB
 
 volatile uint8_t tx_treble = 4;        // TX treble: 0 = off .. 7 = +12dB at 3kHz; for a dull microphone
-int16_t mic_treble(int16_t in)         // in: 0..4092; returns the signal without offset, limited to the range of the ADC
+int16_t mic_proc(int16_t in)           // in: 0..4092; returns the signal without offset, limited to the range of the ADC
 {
   static int16_t x1;
+  int16_t e = mic_reverb(in);          // the echo gets no treble, that would amplify its false tones
   in -= 2048;
   int16_t d = in - x1; x1 = in;
-  in += (int16_t)(d * tx_treble) >> 2;
+  in += ((int16_t)(d * tx_treble) >> 2) + e;
   return min(max(in, -2048), 2047);
 }
 
@@ -189,7 +193,7 @@ inline int16_t mic_fx(int16_t in)
 #ifdef ROGER_BEEP
   if(beep) return beep_sample() * 4;
 #endif
-  return mic_treble(mic_reverb(in));
+  return mic_proc(in);
 }
 
 void dsp_tx()
@@ -313,7 +317,7 @@ void dsp_tx_fm()
   si5351.freq_calc_fast(df);           // calculate SI5351 registers based on frequency shift and carrier frequency
   adc += ADC;
   ADCSRA |= (1 << ADSC);
-  _adc = mic_treble(mic_reverb(adc));
+  _adc = mic_proc(adc);
 }
 
 #define EA(y, x, one_over_alpha)  (y) = (y) + ((x) - (y)) / (one_over_alpha); // exponental averaging [Lyons 13.33.1]
