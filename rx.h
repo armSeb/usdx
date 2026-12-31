@@ -337,6 +337,7 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
   return ac;
 }
 
+volatile uint8_t rx_treble = 4;     // SSB/AM RX treble: 0 = off .. 7 = +12dB at 3kHz, compensates the loss in the op-amps, decimation and output filters
 inline int16_t slow_dsp(int16_t ac)
 {
   static uint8_t absavg256cnt;
@@ -365,6 +366,11 @@ inline int16_t slow_dsp(int16_t ac)
   if(nr) ac = process_nr(ac);
 
   if(filt && (mode != FM)) ac = filt_var(ac);
+  if((mode != FM) && (mode != CW)){
+    static int16_t l1;
+    int16_t d = ac - l1; l1 = ac;
+    ac += (int16_t)(d * rx_treble) >> 2;
+  }
   // from here the audio has 2 additional bits of resolution, these are used by the noise-shaper in the output stage
   if(agc || mode == FM){
     int8_t sh = 14 - sr - volume;
