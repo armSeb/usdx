@@ -94,7 +94,7 @@ void setup()
 #endif
 
   show_banner();
-  lcd.setCursor(7, 0); lcd.print(F(" R")); lcd.print(F(VERSION)); lcd_blanks();
+  lcd.setCursor(7, 0); lcd.print(F(RELEASE)); lcd_blanks();
   lcd.setCursor(0, 1); lcd.print(F("Bonjour !"));
 
 #ifdef QCX
