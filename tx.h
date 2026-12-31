@@ -165,6 +165,16 @@ inline int16_t mic_reverb(int16_t in)  // in: sum of 4 ADC samples (0..4092)
 #define mic_reverb(x)  (x)
 #endif //TX_REVERB
 
+volatile uint8_t tx_treble = 4;        // TX treble: 0 = off .. 7 = +12dB at 3kHz; for a dull microphone
+int16_t mic_treble(int16_t in)         // in: 0..4092; returns the signal without offset, limited to the range of the ADC
+{
+  static int16_t x1;
+  in -= 2048;
+  int16_t d = in - x1; x1 = in;
+  in += (int16_t)(d * tx_treble) >> 2;
+  return min(max(in, -2048), 2047);
+}
+
 volatile uint8_t roger = 0;            // roger beep enabled
 volatile uint8_t beep = 0;             // 0 = microphone, 1 = 800Hz, 2 = 1200Hz
 int8_t beep_sample()
@@ -177,9 +187,9 @@ int8_t beep_sample()
 inline int16_t mic_fx(int16_t in)
 {
 #ifdef ROGER_BEEP
-  if(beep) return 2048 + beep_sample() * 4;
+  if(beep) return beep_sample() * 4;
 #endif
-  return mic_reverb(in);
+  return mic_treble(mic_reverb(in));
 }
 
 void dsp_tx()
@@ -201,7 +211,7 @@ ADCSRA |= (1 << ADSC);  // causes RFI on QCX-SSB units (not on units with direct
   si5351.phase_calc_fast(dp, mode != USB);  // calculate SI5351 registers
   adc += ADC;
   ADCSRA |= (1 << ADSC);
-  _adc = mic_fx(adc) - 2048;
+  _adc = mic_fx(adc);
 
 #ifdef CARRIER_COMPLETELY_OFF_ON_LOW
   if(tx == 1){ OCR1BL = 0; si5351.SendRegister(SI_CLK_OE, TX0RX0); }   // disable carrier
@@ -255,7 +265,7 @@ void dsp_tx_am()
 { // jitter dependent things first
   ADCSRA |= (1 << ADSC);    // start next ADC conversion (trigger ADC interrupt if ADIE flag is set)
   OCR1BL = amp;                        // submit amplitude to PWM register (actually this is done in advance (about 140us) of phase-change, so that phase-delays in key-shaping circuit filter can settle)
-  int16_t adc = mic_fx(ADC * 4) / 4 - 512; // current ADC sample 10-bits analog input, NOTE: first ADCL, then ADCH
+  int16_t adc = mic_fx(ADC * 4) >> 2; // current ADC sample 10-bits analog input, NOTE: first ADCL, then ADCH
   int16_t in = (adc >> MIC_ATTEN);
   in = in << (drive-4);
   in = max(0, min(255, in + am_carrier * 16));
@@ -303,7 +313,7 @@ void dsp_tx_fm()
   si5351.freq_calc_fast(df);           // calculate SI5351 registers based on frequency shift and carrier frequency
   adc += ADC;
   ADCSRA |= (1 << ADSC);
-  _adc = mic_reverb(adc) - 4 * 512;
+  _adc = mic_treble(mic_reverb(adc));
 }
 
 #define EA(y, x, one_over_alpha)  (y) = (y) + ((x) - (y)) / (one_over_alpha); // exponental averaging [Lyons 13.33.1]
