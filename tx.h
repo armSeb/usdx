@@ -29,7 +29,7 @@ volatile uint8_t filt = 0;
 inline void _vox(bool trigger)
 {
   if(trigger){
-    tx = (tx) ? 254 : 255; // hangtime = 255 / 4402 = 58ms (the time that TX at least stays on when not triggered again). tx == 255 when triggered first, 254 follows for subsequent triggers, until tx is off.
+    tx = (tx > 1) ? 254 : 255; // at tx == 1 dsp_tx() has just switched the carrier off, so it must be switched on again (255). hangtime = 255 / 4402 = 58ms (the time that TX at least stays on when not triggered again). tx == 255 when triggered first, 254 follows for subsequent triggers, until tx is off.
   } else {
     if(tx) tx--;
   }
