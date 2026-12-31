@@ -213,7 +213,7 @@ public:
       uint8_t rdiv = 0; // CLK pin sees fout/(2^rdiv)
       if(fout > 300000000){ i/=3; q/=3; fout/=3; }  // for higher freqs, use 3rd harmonic
       if(fout < 500000){ rdiv = 7; fout *= 128; } // Divide by 128 for fout 4..500kHz
-      uint16_t d; if(fout < 30000000) d = (16 * fxtal) / fout; else d = (32 * fxtal) / fout;  // Integer part  .. maybe 44?
+      uint16_t d; if(fout < 30000000) d = (((fout > 20000000) ? 26 : 16) * fxtal) / fout; else d = (32 * fxtal) / fout;  // Integer part  .. maybe 44?  Above 20MHz: VCO at about 650MHz (datasheet: 600..900MHz) instead of 400MHz; not on lower bands, as d must fit in the 7-bit phase register
       if(fout < 3500000) d = (7 * fxtal) / fout;  // PLL at 189MHz to cover 160m (freq>1.48MHz) when using 27MHz crystal
       if(fout > 140000000) d = 4; // for f=140..300MHz; AN619; 4.1.3, this implies integer mode
       if(d % 2) d++;  // even numbers preferred for divider (AN619 p.4 and p.6)
@@ -233,6 +233,7 @@ public:
       oe(0b00000011);  // output enable CLK0, CLK1
 
       _fout = fout;  // cache
+      pll_regs[5] = (_MSC&0xF0000)>>(16-4);  // not set by phase_calc_fast(): the first SSB transmission after power-on was off frequency
       _msa128min512 = fvcoa / fxtal * 128 - 512;
       _msb128=((uint64_t)(fvcoa % fxtal)*_MSC*128) / fxtal;
       _df_mul = ((uint64_t)d * _MSC * 128 * 1024) / fxtal;

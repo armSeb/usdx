@@ -3,13 +3,12 @@
 
 enum event_t { BL=0x10, BR=0x20, BE=0x30, SC=0x01, DC=0x02, PL=0x04, PLC=0x05, PT=0x0C }; // button-left, button-right and button-encoder; single-click, double-click, push-long, push-and-turn
 
-void select_next_mode()  // LSB -> USB -> CW
+void select_next_mode()  // LSB -> USB -> CW -> FM -> AM
 {
   int8_t prev_mode = mode;
   change = true;
   if(rit){ rit = 0; stepsize = prev_stepsize[mode == CW]; return; }  // first press only leaves RIT
-  mode += 1;
-  if(mode > CW) mode = LSB;  // skip all other modes (only LSB, USB, CW)
+  mode = (prev_mode == AM) ? LSB : prev_mode + 1;
   if(mode == CW) { nr  = 0; }
   prev_stepsize[prev_mode == CW] = stepsize; stepsize = prev_stepsize[mode == CW]; // backup stepsize setting for previous mode, restore previous stepsize setting for current selected mode; filter settings captured for either CQ or other modes.
   prev_filt[prev_mode == CW] = filt; filt = prev_filt[mode == CW];  // backup filter setting for previous mode, restore previous filter setting for current selected mode; filter settings captured for either CQ or other modes.

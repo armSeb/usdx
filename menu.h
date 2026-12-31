@@ -184,29 +184,28 @@ void actionCommon(uint8_t action, uint8_t *ptr, uint8_t size){
   eeprom_addr += size;
 }
 
-template<typename T> void paramAction(uint8_t action, volatile T& value, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray[], int32_t _min, int32_t _max, bool continuous){
-  switch(action){
-    case UPDATE:
-    case UPDATE_MENU:
-      if(((int32_t)value + encoder_val) < _min) value = (continuous) ? _max : _min;
-      else if(((int32_t)value + encoder_val) > _max) value = (continuous) ? _min : _max;
-      else value = (int32_t)value + encoder_val;
-      encoder_val = 0;
+// changes a value with the encoder and displays it; returns the new value. One function for all types of values, this saves flash
+int32_t paramUpdate(uint8_t action, int32_t value, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray[], int32_t _min, int32_t _max, bool continuous){
+  value += encoder_val;
+  encoder_val = 0;
+  if(value < _min) value = (continuous) ? _max : _min;
+  else if(value > _max) value = (continuous) ? _min : _max;
 
-      lcd.noCursor();
-      printlabel(action, menuid, label);  // print normal/menu label
-      if(enumArray == NULL){  // print value
-        if((_min < 0) && (value >= 0)) lcd.print('+');  // add + sign for positive values, in case negative values are supported
-        lcd.print(value);
-      } else {
-        lcd.print(enumArray[value]);
-      }
-      lcd_blanks(); lcd_blanks(); //lcd.setCursor(0, 1);
-      break;
-    default:
-      actionCommon(action, (uint8_t *)&value, sizeof(value));
-      break;
+  lcd.noCursor();
+  printlabel(action, menuid, label);  // print normal/menu label
+  if(enumArray == NULL){  // print value
+    if((_min < 0) && (value >= 0)) lcd.print('+');  // add + sign for positive values, in case negative values are supported
+    lcd.print(value);
+  } else {
+    lcd.print(enumArray[value]);
   }
+  lcd_blanks(); lcd_blanks(); //lcd.setCursor(0, 1);
+  return value;
+}
+
+template<typename T> inline void paramAction(uint8_t action, volatile T& value, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray[], int32_t _min, int32_t _max, bool continuous){
+  if((action == UPDATE) || (action == UPDATE_MENU)) value = paramUpdate(action, value, menuid, label, enumArray, _min, _max, continuous);
+  else actionCommon(action, (uint8_t *)&value, sizeof(value));
 }
 
 #ifdef MENU_STR
@@ -392,7 +391,7 @@ int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
     case CWMSG6:    paramAction(action, cw_msg[5],   0x47, F("CW Message 6"), sizeof(cw_msg)); break;
 #endif
 #endif
-    case PWM_MIN: paramAction(action, pwm_min, 0x81, F("PA Bias min"), NULL, 0, pwm_max - 1, false); break;
+    case PWM_MIN: param8(action, pwm_min, 0x81, F("PA Bias min"), NULL, (pwm_max) ? pwm_max - 1 : 0); break;
     case PWM_MAX: paramAction(action, pwm_max, 0x82, F("PA Bias max"), NULL, pwm_min, 255, false); break;
     case SIFXTAL: paramAction(action, si5351.fxtal, 0x83, F("Ref freq"), NULL, 14000000, 28000000, false); break;
     case IQ_ADJ:  param8(action, rx_ph_q, 0x84, F("IQ Phase"), NULL, 180); break;

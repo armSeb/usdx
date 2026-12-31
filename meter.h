@@ -1,7 +1,7 @@
 // LCD symbols, analog readings, S-meter and squelch
 #pragma once
 
-void inline lcd_blanks(){ lcd.print(F("        ")); }
+void __attribute__((noinline)) lcd_blanks(){ lcd.print(F("        ")); }
 
 #define N_FONTS  8
 const byte fonts[N_FONTS][8] PROGMEM = {

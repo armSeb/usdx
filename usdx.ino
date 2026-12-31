@@ -25,9 +25,24 @@
 #include "cat.h"           // CAT interface (TS-480 commands)
 #include "diagnostics.h"   // Error message and start-up checks
 
+#ifdef ROGER_BEEP
+void welcome_beep()  // two tones in the loudspeaker while the version is shown; the transmitter is off: KEY_OUT is a low output, no SI5351 clocks
+{
+  TIMSK2 &= ~(1 << OCIE2A);  // the receiver starts after the beep
+  for(uint16_t i = 0; i != 2000; i++){
+    beep = (i < 900) ? 1 : 2;
+    OCR1AL = (beep_sample() >> (16 - volume)) + 128;  // same level as the CW sidetone
+    delayMicroseconds(120);
+  }
+  beep = 0;
+  TIMSK2 |= (1 << OCIE2A);
+}
+#endif
+
 void setup()
 {
   digitalWrite(KEY_OUT, LOW);  // for safety: to prevent exploding PA MOSFETs, in case there was something still biasing them.
+  pinMode(KEY_OUT, OUTPUT);
   si5351.powerDown();  // disable all CLK outputs (especially needed for si5351 variants that has CLK2 enabled by default, such as Si5351A-B04486-GT)
 
   MCUSR = 0;
@@ -68,7 +83,8 @@ void setup()
 
   initPins();
 
-  delay(100);           // at least 40ms after power rises above 2.7V before sending commands
+  delay(300);           // at least 40ms after power rises above 2.7V before sending commands; extra time for a slowly rising supply
+  si5351.powerDown();   // again, now that the supply is certainly stable
   lcd.begin(16, 4);     // Init LCD
 #ifndef OLED
   for(uint8_t i = 0; i != N_FONTS; i++){  // Init fonts
@@ -79,6 +95,7 @@ void setup()
 
   show_banner();
   lcd.setCursor(7, 0); lcd.print(F(" R")); lcd.print(F(VERSION)); lcd_blanks();
+  lcd.setCursor(0, 1); lcd.print(F("Bonjour !"));
 
 #ifdef QCX
   detect_qcx_capabilities();
@@ -132,9 +149,13 @@ void setup()
   build_lut();
 #endif
 
-  show_banner();  // remove release number
 
   start_rx();
+#ifdef ROGER_BEEP
+  welcome_beep();
+  delay(600);     // time to read the welcome message
+#endif
+  show_banner();  // remove release number
   set_att();  // apply attenuator setting from EEPROM
 
 #if defined(CAT) || defined(TESTBENCH)
