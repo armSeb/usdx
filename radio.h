@@ -60,24 +60,28 @@ void set_att()
 
 #ifdef FM_AUTO_ATT
 volatile uint8_t fm_autoatt = 1;  // 0 = off, 1 = on
-uint8_t auto_att_step(uint8_t a, uint16_t level, uint16_t t)  // returns new attenuator state; t = time in ms
-{
-  static uint16_t t0;
-  if(level > 14000){ t0 = t; return 1; }                          // about 5dB below clipping: attenuate immediately
-  if((!a) || (level > 600)) t0 = t;            // signal still strong
-  if((uint16_t)(t - t0) > 500){ t0 = t; return 0; }               // signal weak for 0.5s: less attenuation
-  return a;
-}
 void auto_att_poll()
 {
+  static uint16_t t0, low; static uint8_t wait = 1;
   if(tx) return;
   uint8_t a = 0;
   if((mode == FM) && fm_autoatt){
-    if(fm_mute) return;  // previous change is settling
+    if(fm_mute || ((uint16_t)((uint16_t)millis() - t0) < 10)) return;  // previous change is settling
+    t0 = millis();
     noInterrupts(); uint16_t level = fm_level; interrupts();
-    a = auto_att_step(auto_att, level, millis());
+    a = auto_att;
+    if(level > 14000){        // about 5dB below clipping: attenuate immediately
+      if(!a){
+        if(fm_hold >= FM_SETTLE){ fm_mute = 4; return; }               // not in the first 0.2s: switching the attenuator off gives a pulse itself
+        wait = (fm_hold) ? min(wait * 2, 16) : 1;              // was needed again within 0.5s: next time wait longer
+      }
+      a = 1; low = 0;
+    } else if(a){             // signal weak or without carrier for 0.5s: less attenuation. Short peaks only delay this. With the antenna switch open the receiver hears its own audio: it stayed attenuated on this
+      if((level <= 600) || !fm_open) low += 4; else low -= min(low, 2);
+      if(low > 200 * wait){ a = 0; low = 0; }
+    }
   }
-  if(a != auto_att){ auto_att = a; fm_mute = 10; set_att(); }  // audio is muted for 40ms, so that switching is not audible
+  if(a != auto_att){ auto_att = a; fm_mute = 10; fm_hold = 125; set_att(); }  // audio is muted for 40ms, so that switching is not audible
 }
 #endif //FM_AUTO_ATT
 
@@ -86,7 +90,7 @@ void afc_poll()  // FM: moves the LO when a station is off frequency, distortion
 {
   static uint16_t t0;
   if(tx || rit || (mode != FM)) return;
-  if(!fm_open || fm_mute){ t0 = millis(); return; }
+  if(!fm_open || fm_mute || (fm_hold >= FM_SETTLE)){ t0 = millis(); return; }
   if((uint16_t)((uint16_t)millis() - t0) < 300) return;  // carrier present for 0.3s
   t0 = millis();
   noInterrupts(); int16_t err = fm_off; interrupts();
@@ -98,22 +102,26 @@ void afc_poll()  // FM: moves the LO when a station is off frequency, distortion
 #endif //FM_AFC
 
 #ifdef FM_IQ_BAL
-void iq_poll()  // FM: corrects the difference between I and Q, measured on a strong carrier during 0.26s
+static int16_t iq_lim(int32_t x, int16_t lim){ return min(max(x, -lim), lim); }
+void iq_poll()  // FM: corrects the difference between I and Q, measured on a carrier during 0.26s; separately with and without attenuator
 {
+  static int16_t s[4];   // gain, phase; with attenuator: gain, phase; unit 1/8192
+  static uint8_t n[2];   // number of measurements
   if(tx || (mode != FM)) return;
-  bool ok = fm_open && fm_att2 && !fm_mute;
+  uint8_t* ee = (uint8_t*)E2END - 11;  // the result is kept in the EEPROM
+  uint8_t a = (auto_att) ? 1 : 0;
+  int16_t* c = &s[2 * a];
+  if(!n[0]){ for(uint8_t k = 0; k != 4; k++) s[k] = (int8_t)eeprom_read_byte(ee + k) * 16; n[0] = n[1] = 4; }
+  iq_gain = (c[0] + 8) >> 4;
+  iq_phase = (c[1] + 8) >> 4;
+  bool ok = fm_open && !fm_mute && (fm_level > 300);
   if(ok && !(iq_n & 1024)) return;
   noInterrupts(); int32_t g = iq_sg, p = iq_sp; uint16_t m = fm_mean; int16_t f = fm_off; iq_sg = iq_sp = 0; iq_n = 0; interrupts();
   if(!ok || (abs(f) < 100)) return;  // not when the carrier is nearly on the LO (50Hz): I and Q do not rotate there
-  static int16_t sg, sp;  // unit 1/8192
-  static uint8_t n = 4;   // first fast, then slow: modulation disturbs the measurement a bit
-  sg += (int16_t)min(max(g * 16 / m, -800), 800) / n;
-  sp -= (int16_t)min(max(p * 16 / m, -800), 800) / n;
-  if(n < 16) n++;
-  sg = min(max(sg, -2000), 2000);
-  sp = min(max(sp, -2000), 2000);
-  iq_gain = (sg + 8) >> 4;
-  iq_phase = (sp + 8) >> 4;
+  uint8_t d = min(n[a], 16);         // first fast, then slow: modulation disturbs the measurement a bit
+  c[0] = iq_lim(c[0] + iq_lim(g * 16 / m, 800) / d, 2000);
+  c[1] = iq_lim(c[1] - iq_lim(p * 16 / m, 800) / d, 2000);
+  if(n[a] < 80){ if(++n[a] == 80){ eeprom_update_byte(ee + 2 * a, iq_gain); eeprom_update_byte(ee + 2 * a + 1, iq_phase); } }  // once after 20s of reception
 }
 #endif //FM_IQ_BAL
 
@@ -233,6 +241,7 @@ void switch_rxtx(uint8_t tx_enable){
 #endif //SEMI_QSK
       {
         digitalWrite(RX, !(EFF_ATT & 0x02)); // RX (enable RX when attenuator not on)
+        fm_hold = 125;
 #ifdef NTX
         digitalWrite(NTX, HIGH);  // RX (disable TX)
 #endif //NTX

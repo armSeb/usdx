@@ -176,7 +176,7 @@ int16_t smeter(int16_t ref = 0)
 #ifdef S_CUSTOM
     if(smode == 6){ // s_custom (currently AGC value)
 #ifdef FM_OFFSET_METER
-      if(mode == FM){ noInterrupts(); int16_t off = fm_off; interrupts(); lcd.setCursor(11, 0); lcd.print(-off / 2); lcd.print(F("   ")); lcd.setCursor(15, 0); lcd.print(auto_att); } else  // carrier position in Hz
+      if(mode == FM){ noInterrupts(); int16_t off = fm_off; uint16_t lev = fm_level; interrupts(); lcd.setCursor(0, 0); lcd.print(lev); lcd.print(F("      ")); lcd.setCursor(10, 0); lcd.print(' '); lcd.print(-off / 2); lcd.print(F("   ")); lcd.setCursor(15, 0); lcd.print(auto_att); } else  // signal level (attenuator switches on above 14000, off below 600), carrier position in Hz, attenuator on
 #endif
       { lcd.setCursor(12, 0); lcd.print((int16_t)centiGain); lcd.print(F("  ")); }
     }

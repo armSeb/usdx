@@ -233,6 +233,8 @@ volatile uint8_t fm_treble = 3;    // FM RX treble: 0 = dark .. 4 = flat after t
 volatile int16_t fm_off = 0;       // measured carrier position; unit 0.477Hz, negative when above the LO
 volatile uint16_t fm_level = 0;    // average carrier magnitude (unattenuated by att2); about 25000 when the ADC just clips
 volatile uint8_t fm_mute = 0;      // mutes the audio for this number of blocks (4ms)
+volatile uint8_t fm_hold = 0;      // number of blocks (4ms) since the antenna switch has been operated, counts down from 125 (0.5s)
+#define FM_SETTLE  75              // above this (0.2s) the op-amps are settling: this pulse is no ADC offset and no strong station
 static uint8_t fm_gain_rx = 255;   // audio gain of the limiter
 static int16_t fm_lim = 1000;      // maximum audio level that does not clip at the current volume
 static uint16_t fm_mean;           // average magnitude of previous block
@@ -255,21 +257,28 @@ volatile uint16_t iq_n;                     // number of samples in the sums, ma
 // interrupted by itself and mixes up the samples, which distorts the audio.
 static inline void fm_step(uint8_t step)
 {
-  static __int24 di, dq;  // low-pass, 0.25s time constant; unit 1/1024, independent of fm_att2
-  static __int24 dev; static uint8_t hold;
+  static __int24 di, dq, e;  // ADC offset, low-pass with 0.25s time constant; unit 1/1024, independent of fm_att2
+  static __int24 dev; static uint8_t hold, n;
+  static bool upd, slow;     // measure the offset in this block, slowly
+  const __int24 lim = 16 * 64;  // two ADC steps
   switch(step){
-    case 2: if(fm_att2) fm_sumi <<= 2; di += fm_sumi - (di >> 6); fm_sumi = 0; break;
-    case 3: { __int24 x = di >> 2; if(fm_att2) x >>= 2; fm_di = x >> 8; fm_ri = 32 + ((uint8_t)x >> 2); break; }
-    case 4: if(fm_att2) fm_sumq <<= 2; dq += fm_sumq - (dq >> 6); fm_sumq = 0; break;
-    case 5: { __int24 x = dq >> 2; if(fm_att2) x >>= 2; fm_dq = x >> 8; fm_rq = 32 + ((uint8_t)x >> 2); break; }
-    case 6: dev += ((__int24)fm_sumd - dev) >> 3; fm_sumd = 0; break;
-    case 7: fm_mean = fm_summ >> 4; fm_summ = 0; break;
+    // After the first second: 8 times slower with a strong signal (the carrier disturbs the measurement, this gave a faint tone, and the hiss was gone
+    // for a while when the station stopped) or with the attenuator on (then the receiver hears its own audio when there is no station)
+    case 0: if(fm_hold) fm_hold--; upd = (fm_hold < FM_SETTLE); slow = (n == 255) && (fm_att2 || auto_att); if(n < 255) n++; break;
+    case 1: { uint8_t s = (fm_level > ((fm_att2) ? 1500 : 3000)) ? 2 : 0; if(s != fm_att2){ fm_att2 = s; fm_mute = 3; upd = false; } break; }  // the offset follows in steps 4 and 7
+    case 2: if(fm_att2) fm_sumi <<= 2; e = fm_sumi - (di >> 6); fm_sumi = 0; break;
+    case 3: if(slow) e >>= 3; else if(n == 255){ if(e > lim) e = lim; if(e < -lim) e = -lim; } if(upd && (fm_hold < FM_SETTLE)) di += e; break;  // the limit keeps interference and the start of a station out of the measurement
+    case 4: { __int24 x = di >> 2; if(fm_att2) x >>= 2; fm_di = x >> 8; fm_ri = 32 + ((uint8_t)x >> 2); break; }
+    case 5: if(fm_att2) fm_sumq <<= 2; e = fm_sumq - (dq >> 6); fm_sumq = 0; break;
+    case 6: if(slow) e >>= 3; else if(n == 255){ if(e > lim) e = lim; if(e < -lim) e = -lim; } if(upd && (fm_hold < FM_SETTLE)) dq += e; break;
+    case 7: { __int24 x = dq >> 2; if(fm_att2) x >>= 2; fm_dq = x >> 8; fm_rq = 32 + ((uint8_t)x >> 2); break; }
+    case 8: dev += ((__int24)fm_sumd - dev) >> 3; fm_sumd = 0; break;
+    case 9: fm_mean = fm_summ >> 4; fm_summ = 0; break;
     // carrier detector: a carrier has a constant magnitude, noise has not (average deviation about 40%)
-    case 8: fm_open = (fm_level > 150) && ((dev * 2 < (__int24)fm_mean * 11) || (fm_level > 6000)); break;  // deviation < 34% (11/32), or strong signal. Without signal a rest of the ADC offset looks like a carrier: the AFC ran away
-    case 9: fm_level = (fm_att2) ? min(fm_mean, 0x3fff) << 2 : fm_mean; break;
-    case 10: fm_lim = (volume > 10) ? 1000 >> (volume - 10) : 1000; break;
-    case 11: if((fm_gain_rx < 255) && !(++hold & 7)) fm_gain_rx++; if(fm_mute) fm_mute--; break;  // recovers slowly (0.1 in 0.8s), otherwise the level is pumping
-    case 1: { uint8_t s = (fm_level > ((fm_att2) ? 1500 : 3000)) ? 2 : 0; if(s != fm_att2){ fm_att2 = s; fm_mute = 3; } }  // the offset follows in steps 3 and 5
+    case 10: fm_open = (fm_level > 150) && ((dev * 2 < (__int24)fm_mean * 11) || (fm_level > 6000)); break;  // deviation < 34% (11/32), or strong signal. Without signal a rest of the ADC offset looks like a carrier: the AFC ran away
+    case 11: fm_level = (fm_att2) ? min(fm_mean, 0x3fff) << 2 : fm_mean; break;
+    case 12: fm_lim = (volume > 10) ? 1000 >> (volume - 10) : 1000; break;
+    case 13: if((fm_gain_rx < 255) && !(++hold & 7)) fm_gain_rx++; if(fm_mute) fm_mute--; break;  // recovers slowly (0.1 in 0.8s), otherwise the level is pumping
   }
 }
 static inline __attribute__((always_inline)) int16_t demod_am_fm(int16_t i, int16_t q, const uint8_t mode)  // AM: i, q have one additional bit of resolution. Called with a constant mode, this saves CPU time
