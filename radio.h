@@ -62,23 +62,23 @@ void set_att()
 volatile uint8_t fm_autoatt = 1;  // 0 = off, 1 = on
 void auto_att_poll()
 {
-  static uint16_t t0, low; static uint8_t wait = 1;
+  static uint16_t t0; static uint8_t low, wait = 1;
   if(tx) return;
   uint8_t a = 0;
   if((mode == FM) && fm_autoatt){
-    if(fm_mute || ((uint16_t)((uint16_t)millis() - t0) < 10)) return;  // previous change is settling
+    if(fm_mute || ((uint16_t)((uint16_t)millis() - t0) < 20)) return;  // previous change is settling
     t0 = millis();
     noInterrupts(); uint16_t level = fm_level; interrupts();
     a = auto_att;
     if(level > 14000){        // about 5dB below clipping: attenuate immediately
       if(!a){
         if(fm_hold >= FM_SETTLE){ fm_mute = 4; return; }               // not in the first 0.2s: switching the attenuator off gives a pulse itself
-        wait = (fm_hold) ? min(wait * 2, 16) : 1;              // was needed again within 0.5s: next time wait longer
+        if(!fm_hold) wait = 1; else if(wait < 4) wait++;       // was needed again within 0.5s: next time wait longer, maximum 2s
       }
       a = 1; low = 0;
     } else if(a){             // signal weak or without carrier for 0.5s: less attenuation. Short peaks only delay this. With the antenna switch open the receiver hears its own audio: it stayed attenuated on this
-      if((level <= 600) || !fm_open) low += 4; else low -= min(low, 2);
-      if(low > 200 * wait){ a = 0; low = 0; }
+      if((level <= 600) || !fm_open) low += 2; else if(low) low--;
+      if(low > (uint8_t)(50 * wait)){ a = 0; low = 0; }
     }
   }
   if(a != auto_att){ auto_att = a; fm_mute = 10; fm_hold = 125; set_att(); }  // audio is muted for 40ms, so that switching is not audible
