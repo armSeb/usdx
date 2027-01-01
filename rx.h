@@ -19,9 +19,10 @@ volatile uint8_t agc = 1;
 #endif
 volatile uint8_t nr = 0;
 volatile uint8_t att = 0;
-uint8_t auto_att = 0;  // automatic attenuator (FM): 0 = off, 1 = -20dB, 2 = -33dB
-#define EFF_ATT  (att | ((auto_att == 0) ? 0 : (auto_att == 1) ? 2 : 3))
+uint8_t auto_att = 0;  // automatic attenuator (FM): 0 = off, 1 = -20dB. More is not useful: with -33dB the signal gets too small for the ADC
+#define EFF_ATT  (att | ((auto_att) ? 2 : 0))
 volatile uint8_t att2 = 2;  // Minimum att2 increased, to prevent numeric overflow on strong signals
+static uint8_t fm_att2;  // att2 as used in FM: at least 2, otherwise the detector overflows on strong signals: loud noise. Weak signals do not need less
 volatile uint8_t _init = 0;
 
 // Old AGC algorithm which only increases gain, but does not decrease it for very strong signals.
@@ -230,7 +231,7 @@ volatile int16_t i, q;
 static int16_t rx_level;
 volatile uint8_t fm_treble = 3;    // FM RX treble: 0 = dark .. 4 = flat after the detector, 5..7 = lifted to compensate the output filter
 volatile int16_t fm_off = 0;       // measured carrier position; unit 0.477Hz, negative when above the LO
-volatile uint16_t fm_level = 0;    // average carrier magnitude (unattenuated by att2); about 13400 when the ADC just clips
+volatile uint16_t fm_level = 0;    // average carrier magnitude (unattenuated by att2); about 25000 when the ADC just clips
 volatile uint8_t fm_mute = 0;      // mutes the audio for this number of blocks (4ms)
 static uint8_t fm_gain_rx = 255;   // audio gain of the limiter
 static int16_t fm_lim = 1000;      // maximum audio level that does not clip at the current volume
@@ -256,8 +257,8 @@ static inline void fm_step(uint8_t step)
     case 6: dev += ((int32_t)fm_sumd - dev) >> 3; fm_sumd = 0; break;
     case 7: fm_mean = fm_summ >> 4; fm_summ = 0; break;
     // carrier detector: a carrier has a constant magnitude, noise has not (average deviation about 40%)
-    case 8: fm_open = (dev * 2 < (int32_t)fm_mean * 11) || (fm_mean > (6000 >> att2)); break;  // deviation < 34% (11/32), or (almost) clipping signal
-    case 9: fm_level = (fm_mean >= (0xffffU >> att2)) ? 0xffff : fm_mean << att2; break;
+    case 8: fm_open = (dev * 2 < (int32_t)fm_mean * 11) || (fm_mean > (6000 >> fm_att2)); break;  // deviation < 34% (11/32), or (almost) clipping signal
+    case 9: fm_level = (fm_mean >= (0xffffU >> fm_att2)) ? 0xffff : fm_mean << fm_att2; break;
     case 10: fm_lim = (volume > 10) ? 1000 >> (volume - 10) : 1000; break;
     case 11: if((fm_gain_rx < 255) && !(++hold & 7)) fm_gain_rx++; if(fm_mute) fm_mute--; break;  // recovers slowly (0.1 in 0.8s), otherwise the level is pumping
   }
@@ -488,7 +489,9 @@ void process(int16_t i_ac2, int16_t q_ac2)
   ozd1 = ac3;
   int16_t ac;
   if(mode >= FM){  // FM, AM: no side-band rejection needed, so skip Hilbert transform
-    uint8_t sr = (mode == AM && att2) ? att2 - 1 : att2;
+    uint8_t sr = att2;
+    if(mode == AM){ if(sr) sr--; }
+    else { if(sr < 2) sr = 2; fm_att2 = sr; }
     ac = demod_am_fm(i_ac2 >> sr, q_ac2 >> sr);
   } else {
   int16_t qh;

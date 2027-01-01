@@ -2,7 +2,7 @@
 #pragma once
 
 #define VERSION   "1.02x"  // version of the original firmware; settings in EEPROM are reset when this changes
-#define RELEASE   "V26"    // our own version, shown at power-on; increase it with every release
+#define RELEASE   "V27"    // our own version, shown at power-on; increase it with every release
 
 // Configuration switches; remove/add a double-slash at line-start to enable/disable a feature; to save space disable e.g. CAT, DIAG, KEYER
 //#define DIAG             1   // Hardware diagnostics on startup (only disable when your rig is working)
@@ -57,7 +57,7 @@
 #define RX_IF_FM       170   // FM carrier position in Hz (LO = freq - RX_IF_FM)
 #define RX_AC_EQ         1   // FM RX: compensates the high-pass of the ADC coupling (0.1uF into 10k||10k = 318Hz); disable when your hardware is DC-coupled
 #define FM_OFFSET_METER  1   // FM RX: S-meter mode "Custom" shows the measured carrier position in Hz (RX_IF_FM = on frequency)
-#define FM_AUTO_ATT      1   // FM RX: switches the attenuator on (-20dB, then -33dB) when the ADC is about to clip; clipping gives a loud noise in FM
+#define FM_AUTO_ATT      1   // FM RX: switches the attenuator on (-20dB) when the ADC is about to clip; clipping gives a loud noise in FM
 #define FM_AFC           1   // FM RX: follows stations that are up to 1.2kHz off frequency (automatic frequency control)
 #define FM_DEEMPH        1   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
 #define FM_DEV        3000   // FM TX: maximum deviation in Hz (CB standard: 2000); menu "FM Mic Gain" sets the maximum microphone gain

@@ -145,7 +145,7 @@ int16_t calc_dbm(uint32_t avg)
 {
   // SDR: rmsV = ADC value * AREF / [ADC DR * processing gain * receiver gain * "RMS compensation"]    = -98.8dB  1 rx gain stage
   const float k = (dsp_cap == SDR) ? (256.0 * 1024.0 * (float)R * 8.0 * 500.0 * 1.414 / (0.707 * 1.1)) : (256.0 * 1024.0 * (float)R * 2.0 * 100.0 * 120.0 / (1.750 * 5.0));
-  return (int16_t)(20 * log10((float)avg * (1 << att2) / k)) + 13 + ((auto_att == 0) ? 0 : (auto_att == 1) ? 20 : 33);  // from rmsV to dBm at 50R
+  return (int16_t)(20 * log10((float)avg * (1 << ((mode == FM) ? fm_att2 : att2)) / k)) + 13 + ((auto_att) ? 20 : 0);  // from rmsV to dBm at 50R
 }
 int16_t smeter(int16_t ref = 0)
 {

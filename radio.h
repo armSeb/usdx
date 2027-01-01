@@ -63,9 +63,9 @@ volatile uint8_t fm_autoatt = 1;  // 0 = off, 1 = on
 uint8_t auto_att_step(uint8_t a, uint16_t level, uint16_t t)  // returns new attenuator state; t = time in ms
 {
   static uint16_t t0;
-  if(level > 7400){ t0 = t; return (a < 2) ? a + 1 : a; }                    // 5dB below clipping: attenuate immediately
-  if((!a) || (level > ((a == 2) ? 600 : 150))) t0 = t;            // signal still strong
-  if((uint16_t)(t - t0) > 500){ t0 = t; return a - 1; }           // signal weak for 0.5s: less attenuation
+  if(level > 14000){ t0 = t; return 1; }                          // about 5dB below clipping: attenuate immediately
+  if((!a) || (level > 600)) t0 = t;            // signal still strong
+  if((uint16_t)(t - t0) > 500){ t0 = t; return 0; }               // signal weak for 0.5s: less attenuation
   return a;
 }
 void auto_att_poll()
