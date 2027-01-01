@@ -460,12 +460,13 @@ volatile uint8_t cat_streaming = 0;
 volatile uint8_t _cat_streaming = 0;
 
 typedef void (*func_t)(void);
-volatile func_t func_ptr;
+volatile func_t tx_ptr;  // function called by the sampling interrupt during TX
+void dsp_step();
+inline void set_step(func_t f){ GPIOR0 = (uint8_t)(uint16_t)f; }   // what the next sampling interrupt does: sdr_rx_00 (RX) or dsp_step (TX)
+inline void set_dsp(func_t f){ tx_ptr = f; set_step(dsp_step); }
 #undef  R  // Decimating 2nd Order CIC filter
 #define R 4  // Rate change from 62500/2 kSPS to 7812.5SPS, providing 12dB gain
 volatile uint8_t admux[3];
-volatile int16_t ocomb, qh;
-volatile uint8_t rx_state = 0;
 
 #pragma GCC push_options
 #pragma GCC optimize ("Ofast")  // compiler-optimization for speed
@@ -497,23 +498,70 @@ s2=clk2*fir(s1, 1, 0, 4, 0, 6, 0, 4, 0, 1, 0, 0)/16
 out=s2
  */
 
+// Sampling: every 16us one interrupt, alternately for Q (odd steps) and I (even steps). These steps only move data: read the ADC, start
+// the next conversion, and (even steps) put a ready-made value in the PWM output. All calculations are done in one go in process(), which is
+// started by step 0. In assembler, because saving the registers took more time than the work itself in C: 36..40 instead of 116..211 cycles.
+// Instructions that change the flags (SREG) are not allowed in the steps. GPIOR0: address of the next step (the steps are located directly
+// behind the interrupt vectors, so the high byte of the address is 0), GPIOR1, GPIOR2: backup of r30, r31.
+#define ADC_GO  ((1 << ADEN) | (1 << ADSC) | (1 << ADIF) | (((uint8_t)log2((uint8_t)(F_CPU / 13 / F_ADC_CONV))) & 0x07))
+#define RX_STEP_BEGIN(n, mux) \
+void __attribute__((naked, used, section(".vectors"))) sdr_rx_0##n(){ asm volatile( \
+  "lds r30, %[mx]   \n\t" \
+  "sts %[admux], r30\n\t"   /* channel of the conversion that starts now */ \
+  "ldi r30, %[go]   \n\t" \
+  "sts %[adcsra], r30\n\t" \
+  "lds r30, %[adcl] \n\t"   /* result of the previous conversion */ \
+  "lds r31, %[adch] \n\t" \
+  "sts %[s], r30    \n\t" \
+  "sts %[s]+1, r31  \n\t" \
+  :: [mx] "i" (&admux[mux]), [admux] "n" (_SFR_MEM_ADDR(ADMUX)), [go] "M" (ADC_GO), [adcsra] "n" (_SFR_MEM_ADDR(ADCSRA)), \
+     [adcl] "n" (_SFR_MEM_ADDR(ADCL)), [adch] "n" (_SFR_MEM_ADDR(ADCH)), [s] "i" (&smp[n]));
+#define RX_STEP_PWM(k)  asm volatile("lds r30, %0 \n\t sts %1, r30" :: "i" (&pwm[k]), "n" (_SFR_MEM_ADDR(OCR1AL)));
+#define RX_STEP_END(next) asm volatile( \
+  "ldi r30, lo8(gs(%x0)) \n\t" \
+  "out %1, r30 \n\t" \
+  "in  r30, %2 \n\t" \
+  "in  r31, %3 \n\t" \
+  :: "i" (next), "I" (_SFR_IO_ADDR(GPIOR0)), "I" (_SFR_IO_ADDR(GPIOR1)), "I" (_SFR_IO_ADDR(GPIOR2)));
+
+static volatile uint16_t smp[8];   // ADC samples, index = step: I on even steps, Q on odd steps
+static volatile uint8_t pwm[4];    // next PWM values for steps 2, 4, 6, 0
+
+extern "C" void __attribute__((signal, used)) process();
+extern "C" void __attribute__((signal, used)) tx_isr(){ tx_ptr(); }
+
 static uint8_t tc = 0;
-void process(int16_t i_ac2, int16_t q_ac2)
+#define FM_WIDE  ((mode == FM) && !filt)
+static inline int16_t decim(const volatile uint16_t* x, int16_t* s, bool wide, bool avg)
+{
+  int16_t a = x[0] - 511, b = x[2] - 511, c = x[4] - 511, d = (avg ? smp[0] : x[6]) - 511;
+  if(avg){ int16_t p = s[4]; s[4] = d; d = (c + d) / 2; c = (b + c) / 2; b = (a + b) / 2; a = (p + a) / 2; }
+  int16_t zb0 = (b + (s[0] + a) * 3 + s[1]) >> 1; s[0] = d; s[1] = c;
+  int16_t za0 = (d + (b + c) * 3 + a) >> 1;
+  int16_t y = s[2] + zb0;
+  y = (wide) ? y << 2 : za0 + y * 3 + s[3];
+  s[2] = za0; s[3] = zb0;
+  return y;
+}
+void process()
 {
   static int16_t ac3;
-#ifdef CAT_STREAMING
-  //while (!( UCSR0A & (1<<UDRE0)));  // wait for empty buffer
-  if(cat_streaming){ uint8_t out = (ac3 >> 2) + 128; if(out == ';') out++; Serial.write(out); }  //UDR0 = (uint8_t)(ac3 + 128);   // from:  https://www.xanthium.in/how-to-avr-atmega328p-microcontroller-usart-uart-embedded-programming-avrgcc
-#endif // CAT_STREAMING
-  static int16_t ozd1, ozd2;  // Output stage
-  if(_init){ ac3 = 0; ozd1 = 0; ozd2 = 0; _init = 0; } // hack: on first sample init accumlators of further stages (to prevent instability)
+  static int16_t ozd1, ozd2, ozi1, ozi2, ocomb; static uint8_t ne;
+  if(_init){ ac3 = 0; ozd1 = 0; ozd2 = 0; ozi1 = 0; ozi2 = 0; ocomb = 0; _init = 0; }
   int16_t od1 = ac3 - ozd1; // Comb section
   ocomb = od1 - ozd2;
-  if(tc++ == 0)   // prevent recursion
-  //if(tc++ > 16)   // prevent recursion
-  interrupts();  // hack, since slow_dsp process exceeds rx sample-time, allow subsequent 7 interrupts for further rx sampling while processing, prevent nested interrupts with tc
-  ozd2 = od1;
-  ozd1 = ac3;
+  if(tc++ == 0) interrupts();
+  ozd2 = od1; ozd1 = ac3;
+  static int16_t qs[5], is[5];
+  int16_t q_ac2 = decim(&smp[1], qs, FM_WIDE, false);
+  int16_t i_ac2 = decim(&smp[2], is, FM_WIDE, true);
+  for(uint8_t k = 0; k != 4; k++){
+    ozi2 = ozi1 + ozi2;          // Integrator section
+    ozi1 = ocomb + ozi1;
+    int16_t o = ozi2 + ne;
+    ne = o & 0x7f;
+    pwm[k] = min(max((o >> 7) + 128, 0), 255);
+  }
   int16_t ac;
   if(mode == FM){  // FM, AM: no side-band rejection needed, so skip Hilbert transform
     if(fm_att2){ i_ac2 >>= 2; q_ac2 >>= 2; }
@@ -546,50 +594,24 @@ void process(int16_t i_ac2, int16_t q_ac2)
 
   tc--;
 }
-static int16_t i_s0za1, i_s0zb0, i_s0zb1, i_s1za1, i_s1zb0, i_s1zb1;
-static int16_t q_s0za1, q_s0zb0, q_s0zb1, q_s1za1, q_s1zb0, q_s1zb1, q_ac2;
 
-#define M_SR  1  // CIC N=3
-// FM with filter 'Full': shorter second decimation filter, passes +/-5kHz. What aliases does not matter here: FM is a single
-// carrier, so the phase of each sample is still correct. The price: 1dB more noise and less rejection of the adjacent channel.
-#define FM_WIDE  ((mode == FM) && !filt)
-void sdr_rx_00(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_01;  int16_t i_s1za0 = (ac + (i_s0za1 + i_s0zb0) * 3 + i_s0zb1) >> M_SR; i_s0za1 = ac; int16_t ac2 = (i_s1za1 + i_s1zb0); if(FM_WIDE) ac2 <<= 2; else ac2 = i_s1za0 + ac2 * 3 + i_s1zb1; i_s1za1 = i_s1za0; process(ac2, q_ac2); }
-void sdr_rx_02(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_03;  i_s0zb1 = i_s0zb0; i_s0zb0 = ac; }
-void sdr_rx_04(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_05;  i_s1zb1 = i_s1zb0; i_s1zb0 = (ac + (i_s0za1 + i_s0zb0) * 3 + i_s0zb1) >> M_SR; i_s0za1 = ac; }
-void sdr_rx_06(){ int16_t ac = sdr_rx_common_i(); func_ptr = sdr_rx_07;  i_s0zb1 = i_s0zb0; i_s0zb0 = ac; }
-void sdr_rx_01(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_02;  q_s0zb1 = q_s0zb0; q_s0zb0 = ac; }
-void sdr_rx_03(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_04;  q_s1zb1 = q_s1zb0; q_s1zb0 = (ac + (q_s0za1 + q_s0zb0) * 3 + q_s0zb1) >> M_SR; q_s0za1 = ac; }
-void sdr_rx_05(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_06;  q_s0zb1 = q_s0zb0; q_s0zb0 = ac; }
-void sdr_rx_07(){ int16_t ac = sdr_rx_common_q(); func_ptr = sdr_rx_00;  int16_t q_s1za0 = (ac + (q_s0za1 + q_s0zb0) * 3 + q_s0zb1) >> M_SR; q_s0za1 = ac; int16_t ac2 = (q_s1za1 + q_s1zb0); q_ac2 = (FM_WIDE) ? ac2 << 2 : q_s1za0 + ac2 * 3 + q_s1zb1; q_s1za1 = q_s1za0; }
-static int16_t ozi1, ozi2;
-
-inline int16_t sdr_rx_common_q(){
-  ADMUX = admux[0]; ADCSRA |= (1 << ADSC); int16_t ac = ADC - 511;
-  return ac;
+RX_STEP_BEGIN(1, 0)                 RX_STEP_END(sdr_rx_02) asm volatile("reti"); }
+RX_STEP_BEGIN(2, 1) RX_STEP_PWM(0)  RX_STEP_END(sdr_rx_03) asm volatile("reti"); }
+RX_STEP_BEGIN(3, 0)                 RX_STEP_END(sdr_rx_04) asm volatile("reti"); }
+RX_STEP_BEGIN(4, 1) RX_STEP_PWM(1)  RX_STEP_END(sdr_rx_05) asm volatile("reti"); }
+RX_STEP_BEGIN(5, 0)                 RX_STEP_END(sdr_rx_06) asm volatile("reti"); }
+RX_STEP_BEGIN(6, 1) RX_STEP_PWM(2)  RX_STEP_END(sdr_rx_07) asm volatile("reti"); }
+RX_STEP_BEGIN(7, 0)                 RX_STEP_END(sdr_rx_00) asm volatile("reti"); }
+RX_STEP_BEGIN(0, 1) RX_STEP_PWM(3)  RX_STEP_END(sdr_rx_01) asm volatile("jmp process"); }
+void __attribute__((naked, used, section(".vectors"))) dsp_step()  // for the transmitter: calls tx_ptr()
+{
+  asm volatile("in r30, %0 \n\t in r31, %1 \n\t jmp tx_isr" :: "I" (_SFR_IO_ADDR(GPIOR1)), "I" (_SFR_IO_ADDR(GPIOR2)));
 }
 
-inline int16_t sdr_rx_common_i()
+ISR(TIMER2_COMPA_vect, ISR_NAKED)  // Timer2 COMPA interrupt
 {
-  ADMUX = admux[1]; ADCSRA |= (1 << ADSC); int16_t adc = ADC - 511;
-  static int16_t prev_adc;
-  int16_t ac = (prev_adc + adc) / 2; prev_adc = adc;
-  if(_init){ ocomb=0; ozi1 = 0; ozi2 = 0; } // hack
-  ozi2 = ozi1 + ozi2;          // Integrator section
-  ozi1 = ocomb + ozi1;
-  static uint8_t ne;           // first order noise-shaping: carry the rounding error of the 8-bit PWM to the next sample
-  int16_t o = ozi2 + ne;
-  ne = o & 0x7f;
-  OCR1AL = min(max((o >> 7) + 128, 0), 255);
-  return ac;
-}
-
-
-ISR(TIMER2_COMPA_vect)  // Timer2 COMPA interrupt
-{
-  func_ptr();
-#ifdef DEBUG
-  numSamples++;
-#endif
+  asm volatile("out %1, r30 \n\t out %2, r31 \n\t in r30, %0 \n\t ldi r31, 0 \n\t ijmp"
+    :: "I" (_SFR_IO_ADDR(GPIOR0)), "I" (_SFR_IO_ADDR(GPIOR1)), "I" (_SFR_IO_ADDR(GPIOR2)));
 }
 
 #pragma GCC pop_options  // end of DSP section

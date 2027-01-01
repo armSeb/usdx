@@ -19,8 +19,7 @@ inline int16_t rx_shift()
 void start_rx()
 {
   _init = 1;
-  rx_state = 0;
-  func_ptr = sdr_rx_00;  //enable RX DSP/SDR
+  set_step(sdr_rx_00);  //enable RX DSP/SDR
   adc_start(2, true, F_ADC_CONV*4); admux[2] = ADMUX;  // Note that conversion-rate for TX is factors more
   if(dsp_cap == SDR){
 //#define SWAP_RX_IQ 1    // Swap I/Q ADC inputs, flips RX sideband
@@ -164,10 +163,10 @@ void switch_rxtx(uint8_t tx_enable){
 #endif
     switch(mode){
       case USB:
-      case LSB: func_ptr = dsp_tx; break;
-      case CW:  func_ptr = dsp_tx_cw; break;
-      case AM:  func_ptr = dsp_tx_am; break;
-      case FM:  func_ptr = dsp_tx_fm; break;
+      case LSB: set_dsp(dsp_tx); break;
+      case CW:  set_dsp(dsp_tx_cw); break;
+      case AM:  set_dsp(dsp_tx_am); break;
+      case FM:  set_dsp(dsp_tx_fm); break;
     }
   } else {  // rx
     if((mode == CW) && (!(semi_qsk_timeout))){
@@ -178,20 +177,19 @@ void switch_rxtx(uint8_t tx_enable){
       semi_qsk_timeout = millis() + 8 * 8;  // no keyer? assume dit-time of 20 WPM
 #endif //KEYER
 #endif //SEMI_QSK
-      if(semi_qsk) func_ptr = dummy; else func_ptr = sdr_rx_00;
+      if(semi_qsk) set_dsp(dummy); else set_step(sdr_rx_00);
     } else {
       centiGain = _centiGain;  // restore AGC setting
 #ifdef SEMI_QSK
       semi_qsk_timeout = 0;
 #endif
-      func_ptr = sdr_rx_00;
+      set_step(sdr_rx_00);
     }
   }
-  if((!dsp_cap) && (!tx_enable) && vox) func_ptr = dummy; //hack: for SSB mode, disable dsp_rx during vox mode enabled as it slows down the vox loop too much!
+  if((!dsp_cap) && (!tx_enable) && vox) set_dsp(dummy); //hack: for SSB mode, disable dsp_rx during vox mode enabled as it slows down the vox loop too much!
   interrupts();
   if(tx_enable) ADMUX = admux[2];
   else _init = 1;
-  rx_state = 0;
 #ifdef CW_DECODER
   if((cwdec) && (mode == CW)){ filteredstate = tx_enable; dec2(); }
 #endif  //CW_DECODER

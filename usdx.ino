@@ -47,30 +47,6 @@ void setup()
 
   MCUSR = 0;
   wdt_enable(WDTO_4S);  // Enable watchdog
-#ifdef DEBUG
-  uint32_t t0, t1;
-  // Benchmark dsp_tx() ISR (this needs to be done in beginning of setup() otherwise when VERSION containts 5 chars, mis-alignment impact performance by a few percent)
-  func_ptr = dsp_tx;
-  t0 = micros();
-  TIMER2_COMPA_vect();
-  t1 = micros();
-  uint16_t load_tx = (float)(t1 - t0) * (float)F_SAMP_TX * 100.0 / 1000000.0 * 16000000.0/(float)F_CPU;
-  // benchmark sdr_rx_00() ISR
-  func_ptr = sdr_rx_00;
-  rx_state = 0;
-  uint16_t load_rx[8];
-  uint16_t load_rx_avg = 0;
-  uint16_t i;
-  for(i = 0; i != 8; i++){
-    rx_state = i;
-    t0 = micros();
-    TIMER2_COMPA_vect();
-    t1 = micros();
-    load_rx[i] = (float)(t1 - t0) * (float)F_SAMP_RX * 100.0 / 1000000.0 * 16000000.0/(float)F_CPU;
-    load_rx_avg += load_rx[i];
-  }
-  load_rx_avg /= 8;
-#endif //DEBUG
   ADMUX = (1 << REFS0);  // restore reference voltage AREF (5V)
 
   // disable external interrupts
@@ -99,17 +75,6 @@ void setup()
 
 #ifdef QCX
   detect_qcx_capabilities();
-#endif
-
-#ifdef DEBUG
-  // Measure CPU loads
-  if(!(load_tx <= 100)){
-    fatal(F("CPU_tx"), load_tx, '%');
-  }
-
-  if(!(load_rx_avg <= 100)){
-      fatal(F("CPU_rx"), load_rx_avg, '%');
-  }
 #endif
 
 #ifdef DIAG
