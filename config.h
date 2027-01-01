@@ -2,7 +2,7 @@
 #pragma once
 
 #define VERSION   "1.02x"  // version of the original firmware; settings in EEPROM are reset when this changes
-#define RELEASE   "V29"    // our own version, shown at power-on; increase it with every release
+#define RELEASE   "V30"    // our own version, shown at power-on; increase it with every release
 
 // Configuration switches; remove/add a double-slash at line-start to enable/disable a feature; to save space disable e.g. CAT, DIAG, KEYER
 //#define DIAG             1   // Hardware diagnostics on startup (only disable when your rig is working)
@@ -39,7 +39,7 @@
 //#define MOX_ENABLE     1   // Monitor-On-Xmit which is audio monitoring on speaker during transmit
 #define FAST_AGC       1   // Adds fast AGC option (good for CW)
 #define VSS_METER      1   // Supports Vss measurement (as s-meter option), requires resistor of 1M between 12V and pin 26 (PC3)
-//#define S_CUSTOM       1  // Enable display of custom values for debug purposes
+#define S_CUSTOM         1   // Adds S-meter mode "Custom": position of the carrier in FM, see FM_OFFSET_METER
 #define SWR_METER      1   // Supports SWR meter with bridge on A6/A7 (LQPF ATMEGA328P) by Alain, K1FM, see: https://groups.io/g/ucx/message/6262 and https://groups.io/g/ucx/message/6361
 //#define ONEBUTTON      1   // Use single (encoder) button to control full the rig; optionally use L/R buttons to completely replace rotory encoder function
 //#define DEBUG          1   // for development purposes only (adds debugging features such as CPU, sample-rate measurement, additional parameters)
@@ -59,6 +59,7 @@
 #define FM_OFFSET_METER  1   // FM RX: S-meter mode "Custom" shows the measured carrier position in Hz (RX_IF_FM = on frequency)
 #define FM_AUTO_ATT      1   // FM RX: switches the attenuator on (-20dB) when the ADC is about to clip; clipping gives a loud noise in FM
 #define FM_AFC           1   // FM RX: follows stations that are up to 1.2kHz off frequency (automatic frequency control)
+#define FM_IQ_BAL        1   // FM RX: measures the difference between I and Q channel on strong stations and corrects it (removes a faint whistle)
 #define FM_DEEMPH        1   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
 #define FM_DEV        3000   // FM TX: maximum deviation in Hz (CB standard: 2000); menu "FM Mic Gain" sets the maximum microphone gain
 #define ROGER_BEEP       1   // SSB/AM/FM TX: two-tone beep when PTT is released, menu "Roger Beep"
@@ -145,9 +146,6 @@
 #endif //!TX_ENABLE
 
 #ifdef SWR_METER
-float FWD;
-float SWR;
-float ref_V = 6.0 * 1.15;
 static uint32_t stimer;
 #define PIN_FWD  A6
 #define PIN_REF  A7

@@ -47,6 +47,12 @@ static inline __attribute__((always_inline)) int16_t mul8r(int16_t x, uint8_t m)
   asm volatile("mul %A1, %2 \n\t lsl r0 \n\t mov %A0, r1 \n\t clr %B0 \n\t adc %A0, %B0 \n\t mulsu %B1, %2 \n\t add %A0, r0 \n\t adc %B0, r1 \n\t clr r1" : "=&r" (y) : "a" (x), "a" (m) : "r0");
   return y;
 }
+static inline __attribute__((always_inline)) int16_t mul8s(int16_t x, int8_t m)  // returns (x * m) >> 8 with signed m
+{
+  int16_t y;
+  asm volatile("mulsu %2, %A1 \n\t mov %A0, r1 \n\t clr %B0 \n\t sbrc %A0, 7 \n\t dec %B0 \n\t muls %B1, %2 \n\t add %A0, r0 \n\t adc %B0, r1 \n\t clr r1" : "=&r" (y) : "a" (x), "a" (m) : "r0");
+  return y;
+}
 #define _SHR(x, k)  (((k) > 2) ? mul8(x, 256 >> (k)) : (x) >> (k))
 #define _CORDIC(k, a)  { int16_t t = i; if(q >= 0){ i += _SHR(q, k); q -= _SHR(t, k); ph += a; } else { i -= _SHR(q, k); q += _SHR(t, k); ph -= a; } }
 

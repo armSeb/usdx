@@ -97,6 +97,26 @@ void afc_poll()  // FM: moves the LO when a station is off frequency, distortion
 }
 #endif //FM_AFC
 
+#ifdef FM_IQ_BAL
+void iq_poll()  // FM: corrects the difference between I and Q, measured on a strong carrier during 0.26s
+{
+  if(tx || (mode != FM)) return;
+  bool ok = fm_open && fm_att2 && !fm_mute;
+  if(ok && !(iq_n & 1024)) return;
+  noInterrupts(); int32_t g = iq_sg, p = iq_sp; uint16_t m = fm_mean; int16_t f = fm_off; iq_sg = iq_sp = 0; iq_n = 0; interrupts();
+  if(!ok || (abs(f) < 100)) return;  // not when the carrier is nearly on the LO (50Hz): I and Q do not rotate there
+  static int16_t sg, sp;  // unit 1/8192
+  static uint8_t n = 4;   // first fast, then slow: modulation disturbs the measurement a bit
+  sg += (int16_t)min(max(g * 16 / m, -800), 800) / n;
+  sp -= (int16_t)min(max(p * 16 / m, -800), 800) / n;
+  if(n < 16) n++;
+  sg = min(max(sg, -2000), 2000);
+  sp = min(max(sp, -2000), 2000);
+  iq_gain = (sg + 8) >> 4;
+  iq_phase = (sp + 8) >> 4;
+}
+#endif //FM_IQ_BAL
+
 int16_t _centiGain = 0;
 
 uint8_t txdelay = 0;

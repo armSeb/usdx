@@ -242,6 +242,13 @@ static __int24 fm_sumi, fm_sumq;   // sum of i, q
 static int16_t fm_di, fm_dq;       // DC offset of the ADC, whole part
 static uint8_t fm_ri, fm_rq;  // rest, 1/64 (+ 32 for rounding); the equaliser amplifies an error 17 times, this gives a whistle on stations that are off frequency
 volatile uint8_t fm_open = 0;      // carrier detected (for AFC)
+#ifdef FM_IQ_BAL
+// Small differences between the I and Q channel (capacitors, resistors) give a mirror image of the carrier, which is heard as a faint
+// whistle at twice the distance between carrier and LO. On a clean carrier the average of |i|-|q| and of sign(i)*q must be zero.
+volatile int8_t iq_gain = 0, iq_phase = 0;  // correction of q, unit 1/512
+volatile int32_t iq_sg, iq_sp;              // sum of |i|-|q|, sum of sign(i)*q
+volatile uint16_t iq_n;                     // number of samples in the sums, maximum 1024
+#endif
 
 // Slow part of the FM detector, called every second sample; each value is updated once per 32 samples (4ms).
 // This is done in small steps: the calculation of a sample must be ready before the next one (128us), otherwise process() gets
@@ -265,7 +272,7 @@ static inline void fm_step(uint8_t step)
     case 1: { uint8_t s = (fm_level > ((fm_att2) ? 1500 : 3000)) ? 2 : 0; if(s != fm_att2){ fm_att2 = s; fm_mute = 3; } }  // the offset follows in steps 3 and 5
   }
 }
-inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additional bit of resolution
+static inline __attribute__((always_inline)) int16_t demod_am_fm(int16_t i, int16_t q, const uint8_t mode)  // AM: i, q have one additional bit of resolution. Called with a constant mode, this saves CPU time
 {
   rx_level = (abs(i) + abs(q)) >> ((mode == AM) ? 1 : 0);  // carrier level for S-meter/squelch; average is 1.27 * magnitude, as for SSB
   static uint8_t odd;
@@ -285,6 +292,9 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
       int16_t d = i - i1; i1 = i; i += (d >> 1) - mul8(di1, 36); di1 = d;
       d = q - q1; q1 = q; q += (d >> 1) - mul8(dq1, 36); dq1 = d;
     }
+#ifdef FM_IQ_BAL
+    q += (mul8s(q, iq_gain) + mul8s(i, iq_phase)) >> 1;
+#endif
   }
   uint16_t ph = 0;  // 65536 = 360 degrees
   uint8_t weak = 0;
@@ -292,6 +302,11 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
     i = abs(i); q = abs(q);
   } else {
     if(i < 0){ i = -i; q = -q; ph = 32768; }
+#ifdef FM_IQ_BAL
+    if(!odd && !(iq_n & 1024)){  // not in the same sample as the other measurements, CPU time is limited
+      iq_n++; iq_sg += i - abs(q); iq_sp += q;
+    }
+#endif
     if((i < 512) && (abs(q) < 512)){ i <<= 3; q <<= 3; weak = 1; }  // preserve phase resolution on weak signals
   }
   _CORDIC(0, 8192); _CORDIC(1, 4836); _CORDIC(2, 2555); _CORDIC(3, 1297);
@@ -342,7 +357,7 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
 }
 
 volatile uint8_t rx_treble = 4;     // SSB/AM RX treble: 0 = off .. 7 = +12dB at 3kHz, compensates the loss in the op-amps, decimation and output filters
-inline int16_t slow_dsp(int16_t ac)
+static inline __attribute__((always_inline)) int16_t slow_dsp(int16_t ac, const uint8_t mode)
 {
   static uint8_t absavg256cnt;
   if(!(absavg256cnt--)){ _absavg256 = absavg256; absavg256 = 0; } else absavg256 += (mode >= FM) ? rx_level : abs(ac);
@@ -491,11 +506,15 @@ void process(int16_t i_ac2, int16_t q_ac2)
   ozd2 = od1;
   ozd1 = ac3;
   int16_t ac;
-  if(mode >= FM){  // FM, AM: no side-band rejection needed, so skip Hilbert transform
-    uint8_t sr = att2;
-    if(mode == FM) sr = fm_att2;
-    else if(sr) sr--;
-    ac = demod_am_fm(i_ac2 >> sr, q_ac2 >> sr);
+  if(mode == FM){  // FM, AM: no side-band rejection needed, so skip Hilbert transform
+    if(fm_att2){ i_ac2 >>= 2; q_ac2 >>= 2; }
+    ac3 = slow_dsp(demod_am_fm(i_ac2, q_ac2, FM), FM);
+    tc--;
+    return;
+  }
+  if(mode == AM){
+    uint8_t sr = att2; if(sr) sr--;
+    ac = demod_am_fm(i_ac2 >> sr, q_ac2 >> sr, AM);
   } else {
   int16_t qh;
   {
@@ -514,7 +533,7 @@ void process(int16_t i_ac2, int16_t q_ac2)
   int16_t i = vi[vn];
   ac = -i - qh;
   }
-  ac3 = slow_dsp(ac);  //inverting I and Q helps dampening a feedback-loop between PWM out and ADC inputs
+  ac3 = slow_dsp(ac, mode);  //inverting I and Q helps dampening a feedback-loop between PWM out and ADC inputs
 
   tc--;
 }

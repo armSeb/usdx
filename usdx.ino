@@ -239,6 +239,9 @@ void loop()
 #ifdef FM_AFC
   afc_poll();
 #endif
+#ifdef FM_IQ_BAL
+  iq_poll();
+#endif
 #ifdef VOX_ENABLE
   vox_poll();
 #endif

@@ -141,11 +141,15 @@ int16_t dbm;
 static uint32_t smeter_t = 0;
 uint8_t squelch_level = 0;
 
-int16_t calc_dbm(uint32_t avg)
+int16_t calc_dbm(uint32_t avg)  // avg must not be 0
 {
   // SDR: rmsV = ADC value * AREF / [ADC DR * processing gain * receiver gain * "RMS compensation"]    = -98.8dB  1 rx gain stage
-  const float k = (dsp_cap == SDR) ? (256.0 * 1024.0 * (float)R * 8.0 * 500.0 * 1.414 / (0.707 * 1.1)) : (256.0 * 1024.0 * (float)R * 2.0 * 100.0 * 120.0 / (1.750 * 5.0));
-  return (int16_t)(20 * log10((float)avg / k)) + 13 + 6 * ((mode == FM) ? fm_att2 : att2) + ((auto_att) ? 20 : 0);  // from rmsV to dBm at 50R
+  // dBm = 20 * log10(avg / 7.63e9) + 13 = 6.02 * log2(avg) - 197.65 + 13; integer calculation (error < 0.1dB), this saves the floating point library
+  uint8_t e = 31;
+  while(!(avg & 0x80000000)){ avg <<= 1; e--; }
+  uint8_t f = avg >> 23;                                                                   // log2(1 + f) = f + 0.34 * f * (1 - f)
+  uint16_t l = ((uint16_t)e << 8) + f + (((uint16_t)(f * (uint8_t)~f) >> 8) * 88 >> 8);    // log2(avg) * 256
+  return (int16_t)(((uint32_t)l * 1541 + 22938) >> 16) - 197 + 13 + 6 * ((mode == FM) ? fm_att2 : att2) + ((auto_att) ? 20 : 0);  // from rmsV to dBm at 50R
 }
 int16_t smeter(int16_t ref = 0)
 {
@@ -218,44 +222,42 @@ void process_squelch() {  // every 33ms: opens immediately, closes after a short
 }
 
 #ifdef SWR_METER
+uint16_t volt100(uint16_t v){ return ((uint32_t)v * 690 + 4092) / 8184; }   // V * 100
+uint16_t watt100(uint16_t v){ return ((uint32_t)v * v + 7034) / 14068; }     // V * V * 100
+void print100(uint16_t x)  // prints x / 100 with two decimals
+{
+  lcd.print(x / 100); lcd.print('.');
+  uint8_t r = x % 100;
+  lcd.print(r / 10); lcd.print(r % 10);
+}
 void readSWR()
 // reads FWD / REF values from A6 and A7 and computes SWR
 // credit Duwayne, KV4QB
 {
-  float v_FWD = 0;
-  float v_REF = 0;
-  for (int i = 0; i <= 7; i++) {
-    v_FWD = v_FWD + (ref_V / 1023) * (int) analogRead(PIN_FWD);
-    v_REF = v_REF + (ref_V / 1023) * (int) analogRead(PIN_REF);
+  uint16_t v_FWD = 0;  // sum of 8 samples; 8184 = ref_V = 6.0 * 1.15 = 6.9V
+  uint16_t v_REF = 0;
+  for (uint8_t i = 0; i <= 7; i++) {
+    v_FWD += analogRead(PIN_FWD);
+    v_REF += analogRead(PIN_REF);
     delay(5);
   }
-  v_FWD = v_FWD / 8;
-  v_REF = v_REF / 8;
+  uint16_t VSWR = 999;  // all values are 100 times enlarged
+  if(v_FWD > v_REF) VSWR = min((uint32_t)(v_FWD + v_REF) * 100 / (v_FWD - v_REF), 999);
 
-  float p_FWD = sq(v_FWD);
-  float p_REV = sq(v_REF);
-
-  float vRatio = v_REF / v_FWD;
-  float VSWR = (1 + vRatio) / (1 - vRatio);
-
-  if ((VSWR > 9.99) || (VSWR < 1) )VSWR = 9.99;
-
-  if (p_FWD != FWD || VSWR != SWR) {
+  static uint16_t FWD, SWR;
+  if (v_FWD != FWD || VSWR != SWR) {
+      FWD = v_FWD;
+      SWR = VSWR;
       lcd.noCursor();
       lcd.setCursor(0,0);
-      switch(swrmeter) {
-        case 1:
-          lcd.print(F(" ")); lcd.print(p_FWD); lcd.print(F("W  SWR:")); lcd.print(VSWR);
-          break;
-        case 2:
-          lcd.print(F(" F:")); lcd.print(p_FWD); lcd.print(F("W R:")); lcd.print(p_REV); lcd.print(F("W"));
-          break;
-        case 3:
-          lcd.print(F(" F:")); lcd.print(v_FWD); lcd.print(F("V R:")); lcd.print(v_REF); lcd.print(F("V"));
-          break;
+      lcd.print((swrmeter == 1) ? F(" ") : F(" F:"));
+      if(swrmeter == 3){
+          print100(volt100(v_FWD)); lcd.print(F("V R:")); print100(volt100(v_REF)); lcd.print('V');
+      } else {
+          print100(watt100(v_FWD));
+          if(swrmeter == 1){ lcd.print(F("W  SWR:")); print100(VSWR); }
+          else { lcd.print(F("W R:")); print100(watt100(v_REF)); lcd.print('W'); }
       }
-    FWD = p_FWD;
-    SWR = VSWR;
   }
 }
 #endif
