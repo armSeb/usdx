@@ -2,7 +2,7 @@
 #pragma once
 
 #define VERSION   "1.02x"  // version of the original firmware; settings in EEPROM are reset when this changes
-#define RELEASE   "V27"    // our own version, shown at power-on; increase it with every release
+#define RELEASE   "V28"    // our own version, shown at power-on; increase it with every release
 
 // Configuration switches; remove/add a double-slash at line-start to enable/disable a feature; to save space disable e.g. CAT, DIAG, KEYER
 //#define DIAG             1   // Hardware diagnostics on startup (only disable when your rig is working)

@@ -145,7 +145,7 @@ int16_t calc_dbm(uint32_t avg)
 {
   // SDR: rmsV = ADC value * AREF / [ADC DR * processing gain * receiver gain * "RMS compensation"]    = -98.8dB  1 rx gain stage
   const float k = (dsp_cap == SDR) ? (256.0 * 1024.0 * (float)R * 8.0 * 500.0 * 1.414 / (0.707 * 1.1)) : (256.0 * 1024.0 * (float)R * 2.0 * 100.0 * 120.0 / (1.750 * 5.0));
-  return (int16_t)(20 * log10((float)avg * (1 << ((mode == FM) ? fm_att2 : att2)) / k)) + 13 + ((auto_att) ? 20 : 0);  // from rmsV to dBm at 50R
+  return (int16_t)(20 * log10((float)avg / k)) + 13 + 6 * ((mode == FM) ? fm_att2 : att2) + ((auto_att) ? 20 : 0);  // from rmsV to dBm at 50R
 }
 int16_t smeter(int16_t ref = 0)
 {
@@ -154,13 +154,13 @@ int16_t smeter(int16_t ref = 0)
 
   if(smode && ((uint32_t)(millis() - smeter_t) > 150)){   // slowed down display slightly
     smeter_t = millis();
-    dbm = calc_dbm(max_absavg256) - ref;
+    dbm = calc_dbm(max_absavg256 + 1) - ref;
     lcd.noCursor();
     if(smode == 1){ // dBm meter
       lcd.setCursor(9, 0); lcd.print((int16_t)dbm); lcd.print(F("dBm "));
     }
     if(smode == 2){ // S-meter
-      uint8_t s = (dbm < -63) ? ((dbm - -127) / 6) : (((uint8_t)(dbm - -73)) / 10) * 10;  // dBm to S (modified to work correctly above S9)
+      uint8_t s = (dbm < -127) ? 0 : (dbm < -63) ? ((dbm - -127) / 6) : (((uint8_t)(dbm - -73)) / 10) * 10;  // dBm to S (modified to work correctly above S9); below S0 the display showed "25"(5)
       lcd.setCursor(14, 0); if(s < 10){ lcd.print('S'); } lcd.print(s);
     }
     if(smode == 3){ // S-bar

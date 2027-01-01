@@ -22,7 +22,7 @@ volatile uint8_t att = 0;
 uint8_t auto_att = 0;  // automatic attenuator (FM): 0 = off, 1 = -20dB. More is not useful: with -33dB the signal gets too small for the ADC
 #define EFF_ATT  (att | ((auto_att) ? 2 : 0))
 volatile uint8_t att2 = 2;  // Minimum att2 increased, to prevent numeric overflow on strong signals
-static uint8_t fm_att2;  // att2 as used in FM: at least 2, otherwise the detector overflows on strong signals: loud noise. Weak signals do not need less
+static uint8_t fm_att2 = 0;  // replaces att2 in FM: 0 on weak signals (they get smaller than one step otherwise: no hiss, deaf), 2 on strong signals (the detector overflows otherwise: loud noise)
 volatile uint8_t _init = 0;
 
 // Old AGC algorithm which only increases gain, but does not decrease it for very strong signals.
@@ -239,7 +239,7 @@ static uint16_t fm_mean;           // average magnitude of previous block
 static __uint24 fm_summ, fm_sumd;  // sum of magnitude, sum of deviation from average magnitude
 static uint8_t fm_cnt;
 static __int24 fm_sumi, fm_sumq;   // sum of i, q
-static int16_t fm_di, fm_dq;       // DC offset of the ADC after the equaliser, times 4
+static int16_t fm_di, fm_dq;       // DC offset of the ADC
 volatile uint8_t fm_open = 0;      // carrier detected (for AFC)
 
 // Slow part of the FM detector, called every second sample; each value is updated once per 32 samples (4ms).
@@ -247,20 +247,21 @@ volatile uint8_t fm_open = 0;      // carrier detected (for AFC)
 // interrupted by itself and mixes up the samples, which distorts the audio.
 static inline void fm_step(uint8_t step)
 {
-  static __int24 di, dq;  // low-pass, 0.25s time constant; unit 1/1024. The equaliser has a gain of 17 for DC
+  static __int24 di, dq;  // low-pass, 0.25s time constant; unit 1/1024, independent of fm_att2
   static int32_t dev; static uint8_t hold;
   switch(step){
-    case 2: di += fm_sumi - (di >> 6); fm_sumi = 0; break;
-    case 3: fm_di = (int16_t)(di >> 4) + (int16_t)(di >> 8); break;
-    case 4: dq += fm_sumq - (dq >> 6); fm_sumq = 0; break;
-    case 5: fm_dq = (int16_t)(dq >> 4) + (int16_t)(dq >> 8); break;
+    case 2: if(fm_att2) fm_sumi <<= 2; di += fm_sumi - (di >> 6); fm_sumi = 0; break;
+    case 3: fm_di = (int16_t)((di + 512) >> 10) >> fm_att2; break;
+    case 4: if(fm_att2) fm_sumq <<= 2; dq += fm_sumq - (dq >> 6); fm_sumq = 0; break;
+    case 5: fm_dq = (int16_t)((dq + 512) >> 10) >> fm_att2; break;
     case 6: dev += ((int32_t)fm_sumd - dev) >> 3; fm_sumd = 0; break;
     case 7: fm_mean = fm_summ >> 4; fm_summ = 0; break;
     // carrier detector: a carrier has a constant magnitude, noise has not (average deviation about 40%)
-    case 8: fm_open = (dev * 2 < (int32_t)fm_mean * 11) || (fm_mean > (6000 >> fm_att2)); break;  // deviation < 34% (11/32), or (almost) clipping signal
-    case 9: fm_level = (fm_mean >= (0xffffU >> fm_att2)) ? 0xffff : fm_mean << fm_att2; break;
+    case 8: fm_open = (fm_level > 150) && ((dev * 2 < (int32_t)fm_mean * 11) || (fm_level > 6000)); break;  // deviation < 34% (11/32), or strong signal. Without signal a rest of the ADC offset looks like a carrier: the AFC ran away
+    case 9: fm_level = (fm_att2) ? min(fm_mean, 0x3fff) << 2 : fm_mean; break;
     case 10: fm_lim = (volume > 10) ? 1000 >> (volume - 10) : 1000; break;
     case 11: if((fm_gain_rx < 255) && !(++hold & 7)) fm_gain_rx++; if(fm_mute) fm_mute--; break;  // recovers slowly (0.1 in 0.8s), otherwise the level is pumping
+    case 1: { uint8_t s = (fm_level > ((fm_att2) ? 1500 : 3000)) ? 2 : 0; if(s != fm_att2){ fm_att2 = s; fm_mute = 3; } }  // the offset follows in steps 3 and 5
   }
 }
 inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additional bit of resolution
@@ -273,8 +274,9 @@ inline int16_t demod_am_fm(int16_t i, int16_t q)  // AM: i, q have one additiona
     if(odd){ fm_sumi += i; fm_sumq += q; }
     static int16_t si, sq;  // leaky integrators: y = x + 2*pi*318/7812 * sum(x), moves the 318Hz high-pass corner to 20Hz
     // clipped strong signals close to the LO charge the integrators beyond 16 bits, so saturate (a wrap-around gives loud noise)
-    si += i - _SHR(si + 32, 6); si = min(max(si, -24000), 24000); i += (si - fm_di) >> 2;
-    sq += q - _SHR(sq + 32, 6); sq = min(max(sq, -24000), 24000); q += (sq - fm_dq) >> 2;
+    i -= fm_di; q -= fm_dq;
+    si += i - _SHR(si + 32, 6); si = min(max(si, -24000), 24000); i += si >> 2;
+    sq += q - _SHR(sq + 32, 6); sq = min(max(sq, -24000), 24000); q += sq >> 2;
 #endif
     // compensates the loss at 1.5..3.5kHz in the op-amps (82k, 1nF: 1.9kHz low-pass) and in the decimation filter: +4dB at 2kHz, +6dB at 3kHz
     if(!filt){  // only with filter 'Full', costs 1dB on weak signals
@@ -490,8 +492,8 @@ void process(int16_t i_ac2, int16_t q_ac2)
   int16_t ac;
   if(mode >= FM){  // FM, AM: no side-band rejection needed, so skip Hilbert transform
     uint8_t sr = att2;
-    if(mode == AM){ if(sr) sr--; }
-    else { if(sr < 2) sr = 2; fm_att2 = sr; }
+    if(mode == FM) sr = fm_att2;
+    else if(sr) sr--;
     ac = demod_am_fm(i_ac2 >> sr, q_ac2 >> sr);
   } else {
   int16_t qh;
