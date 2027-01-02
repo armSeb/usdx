@@ -79,15 +79,18 @@ inline uint16_t ssb(int16_t in)  // in: microphone sample (12 bits); returns the
   static int16_t dc, z1, lp, i1;
   static int16_t s[2][6];
   static uint8_t odd;
+  MIC_ADD();
   int16_t x = in * 2 - (dc >> 2); dc += x >> 2;                            // high-pass 78Hz
   int16_t f = x + z1; z1 = x; f = mul8(f, 208) - mul8(lp, 160); lp = f;  // low-pass 3.4kHz, notch at Fs/2
 
   // Fixed microphone gain in steps of 4..5dB, no automatic gain. It has to be here: the frequency does not depend on the level of the
   // signal, and as the PA is never completely off, noise would be heard whatever its amplitude.
   static const uint8_t gain[] = { 20, 36, 64, 104, 164, 65, 102, 163, 164 };
-  if((drive > 4) && (drive < 8)) f = min(max(f, -1250), 1250) << 2;
-  f = mul8(f << 2, gain[drive]);
+  uint8_t dr = drive;
+  if((dr > 4) && (dr < 8)) f = min(max(f, -1250), 1250) << 2;
+  f = mul8(f << 2, gain[dr]);
   f = min(max(f, -5000), 5000);           // prevents overflow; 14dB above the maximum output
+
 
   // Two all-pass filters with a phase difference of 90 degrees at 0.2..3.7kHz (other sideband: -39dB). Every section:
   // y[n] = a * (x[n] + y[n-2]) - x[n-2], hence even and odd samples have their own states p: input and outputs two samples ago.
@@ -101,12 +104,14 @@ inline uint16_t ssb(int16_t in)  // in: microphone sample (12 bits); returns the
   bool voice = mul8(magn(i, q), 17) > vox_thresh;  // noise gate
   i += TX_BIAS;    // small carrier on the dial frequency, cannot be heard. Without voice the frequency stays there instead of following the noise
 
+  MIC_ADD();
   uint16_t ph = 0;
   bool weak = false;
   if(i < 0){ i = -i; q = -q; ph = 32768; }
   if((i < 1024) && (abs(q) < 1024)){ i <<= 3; q <<= 3; weak = true; }      // more resolution
   _CORDIC(0, 8192); _CORDIC(1, 4836); _CORDIC(2, 2555); _CORDIC(3, 1297); _CORDIC(4, 651); _CORDIC(5, 326); _CORDIC(6, 163);
   uint16_t _amp = mul8(i, (weak) ? 5 : 39);
+  MIC_ADD();
 
 #ifdef CARRIER_COMPLETELY_OFF_ON_LOW
   _vox(voice);
@@ -115,7 +120,7 @@ inline uint16_t ssb(int16_t in)  // in: microphone sample (12 bits); returns the
 #endif
 
   if(_amp > 192) _amp = 192 + min((_amp - 192) >> 2, 63);  // the loudest peaks are limited smoothly
-  uint8_t am = (drive == 8) ? 255 : _amp;                  // drive = 8: always maximum output
+  uint8_t am = (dr == 8) ? 255 : _amp;                  // drive = 8: always maximum output
   amp = (tx) ? lut[am] : 0;
 
   static uint16_t ph1;
@@ -319,34 +324,27 @@ inline int16_t mic_fx(int16_t in)
 
 void dsp_tx()
 { // jitter dependent things first. After a change check that this function has no jump to __prologue_saves__, otherwise use FAST_ENTRY
-  int16_t adc;                         // current ADC sample 10-bits analog input, NOTE: first ADCL, then ADCH
-  adc = ADC;
-  uint8_t start = ADCSRA | (1 << ADSC);  // starts the next conversion
-  ADCSRA = start;
+  MIC_START();                         // the sum of 8 ADC results is one microphone sample, the others are added while SI5351 and ssb() are at work
   static uint8_t amp1;                 // the amplitude goes in three steps to its new value
   uint8_t d = ((uint16_t)amp1 + amp) >> 1;
   OCR1BL = d;                          // 2nd step
   si5351.SendPLLRegisterBulk();        // submit frequency registers to SI5351 over 731kbit/s I2C (takes 54us)
   OCR1BL = amp1 = amp;                 // 3rd step
-  adc += ADC;
-ADCSRA = start;  // causes RFI on QCX-SSB units (not on units with direct biasing); ENABLE this line when using direct biasing!!
   uint16_t dp = ssb(_adc >> MIC_ATTEN); // convert analog input into amplitude and phase steps
   OCR1BL = amp1 + (((int16_t)amp - amp1) >> 2);  // 1st step
-  adc += ADC;
-  ADCSRA = start;
   si5351.phase_calc_fast(dp, mode != USB);  // calculate SI5351 registers
-  adc += ADC;
-  ADCSRA = start;
-  _adc = mic_fx(adc);
+  MIC_ADD();
+  _adc = mic_fx(MIC_SUM() >> 1);
 
 #ifdef CARRIER_COMPLETELY_OFF_ON_LOW
-  if(tx == 1){ OCR1BL = 0; si5351.SendRegister(SI_CLK_OE, TX0RX0); }   // disable carrier
-  if(tx == 255){ si5351.SendRegister(SI_CLK_OE, TX1RX0); } // enable carrier
+  uint8_t t = tx;
+  if(t == 1){ OCR1BL = 0; si5351.SendRegister(SI_CLK_OE, TX0RX0); }   // disable carrier
+  if(t == 255){ si5351.SendRegister(SI_CLK_OE, TX1RX0); } // enable carrier
 #endif
 
 #ifdef MOX_ENABLE
   if(!mox) return;
-  OCR1AL = (adc << (mox-1)) + 128;  // TX audio monitoring
+  OCR1AL = (_adc << (mox-1)) + 128;  // TX audio monitoring
 #endif
 }
 
@@ -389,9 +387,10 @@ void dsp_tx_cw()
 volatile uint8_t am_carrier = 8;      // AM carrier level in steps of 1/16 of the maximum amplitude; 8 = half amplitude, leaves room for 100% modulation
 void dsp_tx_am()
 { // jitter dependent things first
-  ADCSRA |= (1 << ADSC);    // start next ADC conversion (trigger ADC interrupt if ADIE flag is set)
   OCR1BL = amp;                        // submit amplitude to PWM register (actually this is done in advance (about 140us) of phase-change, so that phase-delays in key-shaping circuit filter can settle)
-  int16_t adc = mic_fx(ADC * 4) >> 2; // current ADC sample 10-bits analog input, NOTE: first ADCL, then ADCH
+  MIC_START();                         // sum of 4 ADC results
+  for(uint8_t i = 3; i--; ){ delayMicroseconds(10); MIC_ADD(); }
+  int16_t adc = mic_fx(MIC_SUM()) >> 2;
   int16_t in = (adc >> MIC_ATTEN);
   in = in << (drive-4);
   in = max(0, min(255, in + am_carrier * 16));
@@ -423,23 +422,18 @@ inline int16_t FAST fm_mod(int16_t in)  // in: microphone sample (12 bits), retu
 
 void dsp_tx_fm()
 { // jitter dependent things first
-  int16_t adc = ADC;                   // sum of 4 ADC samples, as in dsp_tx()
-  ADCSRA |= (1 << ADSC);
+  MIC_START();                         // sum of 6 ADC results, see dsp_tx()
   OCR1BL = lut[255];                   // submit amplitude to PWM register (actually this is done in advance (about 140us) of phase-change, so that phase-delays in key-shaping circuit filter can settle)
   si5351.SendPLLRegisterBulk();       // submit frequency registers to SI5351 over 731kbit/s I2C (transfer takes 64/731 = 88us, then PLL-loopfilter probably needs 50us to stabalize)
-  adc += ADC;
-  ADCSRA |= (1 << ADSC);
 #ifdef ROGER_BEEP
   int16_t df = (beep) ? beep_sample() * 20 : fm_mod(_adc);  // beep with 2kHz deviation
 #else
   int16_t df = fm_mod(_adc);
 #endif
-  adc += ADC;
-  ADCSRA |= (1 << ADSC);
+  MIC_ADD();
   si5351.freq_calc_fast(df);           // calculate SI5351 registers based on frequency shift and carrier frequency
-  adc += ADC;
-  ADCSRA |= (1 << ADSC);
-  _adc = mic_proc(adc);
+  MIC_ADD();
+  _adc = mic_proc(mul8(MIC_SUM(), 171));  // 6 -> 4 results
 }
 
 #define EA(y, x, one_over_alpha)  (y) = (y) + ((x) - (y)) / (one_over_alpha); // exponental averaging [Lyons 13.33.1]

@@ -33,6 +33,7 @@ void calibrate_pa()  // transmits a carrier with increasing PA bias; use a dummy
 {
   switch_rxtx(255);
   set_dsp(dummy);
+  ADCSRA &= ~(1 << ADATE);               // analogRead() waits for the end of a single conversion
   uint8_t v = 0;
   for(uint16_t k = 0; k != 17; k++){
     OCR1BL = min(k * 16, pwm_max);

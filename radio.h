@@ -186,7 +186,8 @@ void switch_rxtx(uint8_t tx_enable){
   }
   if((!dsp_cap) && (!tx_enable) && vox) set_dsp(dummy); //hack: for SSB mode, disable dsp_rx during vox mode enabled as it slows down the vox loop too much!
   interrupts();
-  if(tx_enable) ADMUX = admux[2];
+  ADCSRA &= ~((1 << ADEN) | (1 << ADATE));  // stops the ADC
+  if(tx_enable){ ADMUX = admux[2]; ADCSRA |= (1 << ADEN) | ((mode == CW) ? 0 : (1 << ADATE) | (1 << ADSC)); }  // the ADC converts the microphone signal continuously
   else _init = 1;
 #ifdef CW_DECODER
   if((cwdec) && (mode == CW)){ filteredstate = tx_enable; dec2(); }
@@ -201,6 +202,7 @@ void switch_rxtx(uint8_t tx_enable){
     } else
     {
       digitalWrite(RX, LOW); // TX (disable RX)
+      pinMode(AUDIO1, OUTPUT); pinMode(AUDIO2, OUTPUT);  // LOW: the op-amps of the receiver stay on, their noise must not get into AREF and the microphone signal
 #ifdef NTX
       digitalWrite(NTX, LOW);  // TX (enable TX)
 #endif //NTX
@@ -219,6 +221,7 @@ void switch_rxtx(uint8_t tx_enable){
 #endif
     }
   } else {  // rx
+      pinMode(AUDIO1, INPUT); pinMode(AUDIO2, INPUT);
 #ifdef KEY_CLICK
       if(OCR1BL != 0) {
        for(uint16_t i = 0; i != 31; i++) {   // ramp down of amplitude: soft falling edge to prevent key clicks
@@ -254,6 +257,7 @@ void switch_rxtx(uint8_t tx_enable){
       if(!vox) if(cat_active){ DDRC |= (1<<2); } // enable PC2, so that ADC2 is pulled-down so that CAT TX is not disrupted via mic input
 #endif
   }
+  if(!tx_enable){ ADMUX = admux[0]; ADCSRA |= (1 << ADEN) | (1 << ADSC); delayMicroseconds(21); }  // the receiver starts with a new result
   OCR2A = ((F_CPU / 64) / ((!tx_enable) ? F_SAMP_RX : (mode == CW) ? F_SAMP_TX_CW : F_SAMP_TX)) - 1;
   TIMSK2 |= (1 << OCIE2A);  // enable timer compare interrupt TIMER2_COMPA_vect
 }

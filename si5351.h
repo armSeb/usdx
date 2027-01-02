@@ -3,6 +3,13 @@
 
 #define TX_NEG  19661  // SSB transmitter: phase steps between -108 and +252 degrees are used (audio -2.3..+5.5kHz); 65536 = 360 degrees
 
+// Transmitter: the ADC converts the microphone signal continuously (10.4us per conversion). Eight results per audio sample are added, which
+// averages the noise of the ADC; the results are taken at least 10.4us apart. The sum is in GPIOR1 and GPIOR2, as these are fast to access; the interrupt routine uses them only at its start.
+#define MIC_ADD()  asm volatile("lds r22, %2 \n\t lds r23, %3 \n\t in r24, %0 \n\t in r25, %1 \n\t add r24, r22 \n\t adc r25, r23 \n\t out %0, r24 \n\t out %1, r25" \
+  :: "I" (_SFR_IO_ADDR(GPIOR1)), "I" (_SFR_IO_ADDR(GPIOR2)), "n" (_SFR_MEM_ADDR(ADCL)), "n" (_SFR_MEM_ADDR(ADCH)) : "r22", "r23", "r24", "r25")
+#define MIC_START()  { uint16_t a_ = ADC; GPIOR1 = a_; GPIOR2 = a_ >> 8; }   // first result: GPIOR1 and GPIOR2 hold r30 and r31 when the interrupt routine starts
+#define MIC_SUM()  ((uint16_t)GPIOR2 << 8 | GPIOR1)
+
 // I2C communication starts with a START condition, multiple single byte-transfers (MSB first) followed by an ACK/NACK and stops with a STOP condition;
 // during data-transfer SDA may only change when SCL is LOW, during a START/STOP condition SCL is HIGH and SDA goes DOWN for a START and UP for a STOP.
 // https://www.ti.com/lit/an/slva704/slva704.pdf
@@ -166,13 +173,16 @@ public:
     pll_regs[7] = BB0((uint16_t)msb128);
   }
 
-  inline void SendPLLRegisterBulk(){
+  inline void SendPLLRegisterBulk(){  // adds three ADC results to the microphone sample in the meantime, only used when transmitting
     i2c.start();
     i2c.SendByte(SI5351_ADDR << 1);
+    MIC_ADD();
     i2c.SendByte(26+0*8 + 4);  // Write to PLLA
     i2c.SendByte(pll_regs[4]);
+    MIC_ADD();
     i2c.SendByte(pll_regs[5]);
     i2c.SendByte(pll_regs[6]);
+    MIC_ADD();
     i2c.SendByte(pll_regs[7]);
     i2c.stop();
   }
