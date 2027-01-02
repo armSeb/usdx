@@ -155,7 +155,7 @@ void switch_rxtx(uint8_t tx_enable){
   tx = tx_enable;
   if(tx_enable){  // tx
 #ifdef TX_REVERB
-    memset(rev1, 0, sizeof(rev1)); memset(rev2, 0, sizeof(rev2));  // no tail of the previous transmission
+    memset(rev, 0, sizeof(rev));  // no tail of the previous transmission
 #endif
     _centiGain = centiGain;  // backup AGC setting
 #ifdef SEMI_QSK

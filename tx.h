@@ -142,7 +142,9 @@ volatile uint8_t reverb = 0;           // 0 = off, 1..4 = reverb level
 #define REV_N1 145                     // two comb filters with different delays (37ms, 29ms)
 #define REV_N2 113
 #define REV_GAIN(r)  (3 * (r))         // echo level
-static int8_t rev1[REV_N1], rev2[REV_N2];
+static int8_t rev[REV_N1 + REV_N2];     // during RX this memory is used by the receive filters (rx_mem)
+#define rev1  rev
+#define rev2  (&rev[REV_N1])
 inline int8_t rev_comb(int8_t* p, int16_t x)  // returns delayed sample, stores input + 5/8 of the delayed sample
 {
   int8_t c = *p;

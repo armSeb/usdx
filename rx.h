@@ -110,116 +110,90 @@ inline int16_t process_nr(int16_t in)
 #define N_FILT 7
 uint8_t prev_filt[] = { 0 , 4 }; // default filter for modes resp. CW, SSB
 
-/* basicdsp filter simulation:
-  samplerate=7812
-  za0=in
-  p1=slider1*10
-  p2=slider2*10
-  p3=slider3*10
-  p4=slider4*10
-  zb0=(za0+2*za1+za2)/2-(p1*zb1+p2*zb2)/16
-  zc0=(zb0+2*zb1+zb2)/4-(p3*zc1+p4*zc2)/16
-  zc2=zc1
-  zc1=zc0
-  zb2=zb1
-  zb1=zb0
-  za2=za1
-  za1=za0
-  out=zc0
-
-  samplerate=7812
-  za0=in
-  p1=slider1*100+100
-  p2=slider2*100
-  p3=slider3*100+100
-  p4=slider4*100
-  zb0=(za0+2*za1+za2)-(-p1*zb1+p2*zb2)/64
-  zc0=(zb0-2*zb1+zb2)/8-(-p3*zc1+p4*zc2)/64
-  zc2=zc1
-  zc1=zc0
-  zb2=zb1
-  zb1=zb0
-  za2=za1
-  za1=za0
-  out=zc0/8
-*/
-// signed 16-bit * unsigned 8-bit = 32-bit multiplication in 11 cycles (instead of __mulhisi3 call)
-inline int32_t _mulsu(int16_t x, uint8_t k)
+// Audio filters: sections of 2nd order in series, y = (b0 * (x + x2) + b1 * x1 + a1 * y1 + a2 * y2) / 64, 24-bit arithmetic with rounding. 96 cycles per section
+#define MAC8x16(l, h)  /* r16:r23:r22 += r20 * h:l, r20 = next coefficient; r21 = 0 */ \
+    "lpm  r20, Z+          \n\t" \
+    "mulsu r20, " #l "     \n\t" \
+    "sbc  r16, r21         \n\t"   /* sign extension: carry = bit 15 of the product */ \
+    "add  r22, r0          \n\t" \
+    "adc  r23, r1          \n\t" \
+    "adc  r16, r21         \n\t" \
+    "muls r20, " #h "      \n\t" \
+    "add  r23, r0          \n\t" \
+    "adc  r16, r1          \n\t"
+extern "C" void __attribute__((naked, used, noinline)) iir_core()  // in, out: r25:r24, Z = coefficients, X = state (4 bytes per section + 4), r17 = number of sections
 {
-  int32_t r;
-  asm volatile("mul %A1, %2 \n\t movw %A0, r0 \n\t mulsu %B1, %2 \n\t sbc %D0, %D0 \n\t mov %C0, r1 \n\t clr r1 \n\t add %B0, r0 \n\t adc %C0, r1 \n\t adc %D0, r1"
-               : "=&r" (r) : "a" (x), "a" (k) : "r0");
-  return r;
+  asm volatile(
+    "push r28              \n\t"
+    "push r29              \n\t"
+    "movw r28, r26         \n\t"
+    "clr  r21              \n\t"
+    "1: ldd r26, Y+0       \n\t"   // x1
+    "ldd  r27, Y+1         \n\t"
+    "ldd  r18, Y+2         \n\t"   // x2
+    "ldd  r19, Y+3         \n\t"
+    "std  Y+0, r24         \n\t"
+    "std  Y+1, r25         \n\t"
+    "std  Y+2, r26         \n\t"
+    "std  Y+3, r27         \n\t"
+    "add  r18, r24         \n\t"
+    "adc  r19, r25         \n\t"
+    "ldi  r22, 32          \n\t"
+    "clr  r23              \n\t"
+    "clr  r16              \n\t"
+    MAC8x16(r18, r19)
+    "movw r18, r26         \n\t"
+    MAC8x16(r18, r19)
+    "ldd  r18, Y+4         \n\t"   // y1, y2: state of the next section
+    "ldd  r19, Y+5         \n\t"
+    MAC8x16(r18, r19)
+    "ldd  r18, Y+6         \n\t"
+    "ldd  r19, Y+7         \n\t"
+    MAC8x16(r18, r19)
+    "lsl  r22              \n\t"
+    "rol  r23              \n\t"
+    "rol  r16              \n\t"
+    "lsl  r22              \n\t"
+    "rol  r23              \n\t"
+    "rol  r16              \n\t"
+    "mov  r24, r23         \n\t"
+    "mov  r25, r16         \n\t"
+    "adiw r28, 4           \n\t"
+    "dec  r17              \n\t"
+    "breq 2f               \n\t"
+    "rjmp 1b               \n\t"
+    "2: ldd r22, Y+0       \n\t"
+    "ldd  r23, Y+1         \n\t"
+    "std  Y+2, r22         \n\t"
+    "std  Y+3, r23         \n\t"
+    "std  Y+0, r24         \n\t"
+    "std  Y+1, r25         \n\t"
+    "clr  r1               \n\t"
+    "pop  r29              \n\t"
+    "pop  r28              \n\t"
+    "ret                   \n\t");
 }
-#define _BQ(a, b, c)  ((int16_t)((uint16_t)(a) + (uint16_t)(b) + (uint16_t)(c)))  // sum modulo 2^16
-#define _SR6(x)  ((int16_t)((((x) + 32) << 2) >> 8))  // rounded division by 64
 
-inline int16_t filt_var(int16_t za0)  //filters build with www.micromodeler.com
+const int8_t iir_ssb[3][16] PROGMEM = {  // b0, b1, a1, a2: 300Hz high-pass and elliptic low-pass of 6th order, -55dB
+  { 56, -112, 111, -49,  27, 53, -15,  -9,  41, 73, -62, -43,  52, 82, -85, -60 },   // 0-2900Hz; -46dB from 3200Hz
+  { 56, -112, 111, -48,  23, 34,  18,  -5,  26, 50, -18, -37,  42, 52, -43, -57 },   // 0-2400Hz; -42dB from 2700Hz
+  { 57, -114, 110, -48,  11, 19,  54, -17,  23, 18,  31, -40,  34, 14,  14, -58 },   // 0-1800Hz; -50dB from 2100Hz
+};
+const int8_t iir_cw[4][8] PROGMEM = {    // resonators (SR=4465Hz design); the gain of 8 is removed afterwards
+  { 0, 64, 114, -57,  64, -128,  95, -52 },   // 600Hz+-250Hz
+  { 0, 64, 113, -60,  16,  -32, 106, -59 },   // 600Hz+-100Hz
+  { 0, 64, 110, -62,   4,   -8, 113, -62 },   // 600Hz+-50Hz
+  { 0, 64, 110, -61,   2,   -4, 112, -62 },   // 600Hz+-18Hz
+};
+inline int16_t filt_var(int16_t x)
 {
-  static int16_t za1,za2;
-  static int16_t zb0,zb1,zb2;
-  static int16_t zc0,zc1,zc2;
-
-  if(filt < 4)
-  {  // for SSB filters
-    // 1st Order (SR=8kHz) IIR in Direct Form I, 8x8:16
-    // M0PUB: There was a bug here, since za1 == zz1 at this point in the code, and the old algorithm for the 300Hz high-pass was:
-    // After correction, this filter still introduced almost 6dB attenuation, so I adjusted the coefficients
-    static int16_t zz1,zz2;
-    zz2=zz1;
-    zz1=za0;
-    za0=_BQ(30*(za0-zz2)+16, 25*za1, 0)>>5;                        //300-Hz high-pass; feedback from previous output (za1). NOTE: with zz1 (=current input) as below, this is a FIR with +10dB treble boost instead
-
-    // 4th Order (SR=7812Hz) Chebyshev 0.5dB; 16-bit arithmetic (intermediate wrap-around cancels out, input is limited by slow_dsp)
-    { int16_t sa = za0+2*za1+za2;
-    switch(filt){
-      case 1: zb0=_BQ(9*sa+16, -12*zb1, -6*zb2)>>5; zc0=_BQ(32*(zb0+2*zb1+zb2)+16, -40*zc1, -25*zc2)>>5; break;   // 0-2900Hz
-      case 2: zb0=_BQ(9*sa+32, 11*zb1, -11*zb2)>>6; zc0=_BQ(32*(zb0+2*zb1+zb2)+16, -21*zc1, -23*zc2)>>5; break;   // 0-2400Hz
-      case 3: zb0=_BQ(3*sa+32, 46*zb1, -17*zb2)>>6; zc0=_BQ(32*(zb0+2*zb1+zb2)+16, 5*zc1, -23*zc2)>>5; break;   // 0-1800Hz
-    } }
-
-    zc2=zc1;
-    zc1=zc0;
-
-    zb2=zb1;
-    zb1=zb0;
-
-    za2=za1;
-    za1=za0;
-
-    return zc0;
-  } else { // for CW filters
-    //   (2nd Order (SR=4465Hz) IIR in Direct Form I, 8x8:16), adding 64x front-gain (to deal with later division)
-    {
-      switch(filt){
-
-        case 4: zb0=(0*za0+1*za1+0*za2)+_SR6(_mulsu(zb1,114)-_mulsu(zb2,57)); break; //600Hz+-250Hz
-        case 5: zb0=(0*za0+1*za1+0*za2)+_SR6(_mulsu(zb1,113)-_mulsu(zb2,60)); break; //600Hz+-100Hz
-        case 6: zb0=(0*za0+1*za1+0*za2)+_SR6(_mulsu(zb1,110)-_mulsu(zb2,62)); break; //600Hz+-50Hz
-        case 7: zb0=(0*za0+1*za1+0*za2)+_SR6(_mulsu(zb1,110)-_mulsu(zb2,61)); break; //600Hz+-18Hz
-
-      }
-
-      switch(filt){
-
-        case 4: zc0=(zb0-2*zb1+zb2)+_SR6(_mulsu(zc1,95)-_mulsu(zc2,52)); break; //600Hz+-250Hz
-        case 5: zc0=((zb0-2*zb1+zb2+2)>>2)+_SR6(_mulsu(zc1,106)-_mulsu(zc2,59)); break; //600Hz+-100Hz
-        case 6: zc0=((zb0-2*zb1+zb2+8)>>4)+_SR6(_mulsu(zc1,113)-_mulsu(zc2,62)); break; //600Hz+-50Hz
-        case 7: zc0=((zb0-2*zb1+zb2+16)>>5)+_SR6(_mulsu(zc1,112)-_mulsu(zc2,62)); break; //600Hz+-18Hz
-
-      }
-    }
-    zc2=zc1;
-    zc1=zc0;
-
-    zb2=zb1;
-    zb1=zb0;
-
-    za2=za1;
-    za1=za0;
-
-    return (zc0 + 4) >> 3; // compensate the front-end gain
-  }
+  static int16_t state[10];
+  const int8_t* c; uint8_t n = 2;
+  if(filt < 4){ c = iir_ssb[filt - 1]; n = 4; x <<= 4; }  // more resolution, the input is limited to +/-290 by slow_dsp
+  else c = iir_cw[filt - 4];
+  register int16_t y asm("r24") = x; register uint8_t cnt asm("r17") = n; int16_t* st = state;
+  asm volatile("call iir_core" : "+r" (y), "+r" (cnt), "+x" (st), "+z" (c) :: "r0", "r16", "r18", "r19", "r20", "r21", "r22", "r23");
+  return (y + 8) >> ((n == 4) ? 4 : 3);
 }
 
 static uint32_t absavg256 = 0;
@@ -231,6 +205,7 @@ volatile int16_t i, q;
 static int16_t rx_level;
 volatile uint8_t fm_treble = 3;    // FM RX treble: 0 = dark .. 4 = flat after the detector, 5..7 = lifted to compensate the output filter
 volatile int16_t fm_off = 0;       // measured carrier position; unit 0.477Hz, negative when above the LO
+static int32_t fm_dc;              // sum of the frequency, for fm_off
 volatile uint16_t fm_level = 0;    // average carrier magnitude (unattenuated by att2); about 25000 when the ADC just clips
 volatile uint8_t fm_mute = 0;      // mutes the audio for this number of blocks (4ms)
 volatile uint8_t fm_hold = 0;      // number of blocks (4ms) since the antenna switch has been operated, counts down from 125 (0.5s)
@@ -277,7 +252,8 @@ static inline void fm_step(uint8_t step)
     // carrier detector: a carrier has a constant magnitude, noise has not (average deviation about 40%)
     case 10: fm_open = (fm_level > 150) && (abs(fm_off) > 4) && ((dev * 2 < (__int24)fm_mean * 11) || (fm_level > 6000)); break;  // deviation < 34% (11/32), or strong signal. Without signal a rest of the ADC offset looks like a carrier: the AFC ran away. It has a frequency of 0Hz
     case 11: fm_level = (fm_att2) ? min(fm_mean, 0x3fff) << 2 : fm_mean; break;
-    case 12: fm_lim = (volume > 10) ? 1000 >> (volume - 10) : 1000; break;
+    case 12: if(abs(fm_off) > 5500) fm_dc = 0;  // more than 2.6kHz is not possible: the detector has locked on the wrong side (phase jumps), start again
+      fm_lim = (volume > 10) ? 1000 >> (volume - 10) : 1000; break;
     case 13: if((fm_gain_rx < 255) && !(++hold & 7)) fm_gain_rx++; if(fm_mute) fm_mute--; break;  // recovers slowly (0.1 in 0.8s), otherwise the level is pumping
   }
 }
@@ -295,11 +271,10 @@ static inline __attribute__((always_inline)) int16_t demod_am_fm(int16_t i, int1
     si += i - _SHR(si + fm_ri, 6); si = min(max(si, -24000), 24000); i += si >> 2;
     sq += q - _SHR(sq + fm_rq, 6); sq = min(max(sq, -24000), 24000); q += sq >> 2;
 #endif
-    // compensates the loss at 1.5..3.5kHz in the op-amps (82k, 1nF: 1.9kHz low-pass) and in the decimation filter: +4dB at 2kHz, +6dB at 3kHz
-    if(!filt){  // only with filter 'Full', costs 1dB on weak signals
-      static int16_t i1, q1, di1, dq1;
-      int16_t d = i - i1; i1 = i; i += (d >> 1) - mul8(di1, 36); di1 = d;
-      d = q - q1; q1 = q; q += (d >> 1) - mul8(dq1, 36); dq1 = d;
+    if(!filt){  // compensates (with FIR_FM) the loss and the phase shift in the op-amps (82k, 1nF: 1.9kHz low-pass)
+      static int16_t i1, q1;
+      int16_t d = i - i1; i1 = i; i += d >> 2;
+      d = q - q1; q1 = q; q += d >> 2;
     }
 #ifdef FM_IQ_BAL
     q += (mul8s(q, iq_gain) + mul8s(i, iq_phase)) >> 1;
@@ -327,8 +302,7 @@ static inline __attribute__((always_inline)) int16_t demod_am_fm(int16_t i, int1
   } else {
     _CORDIC(4, 651); _CORDIC(5, 326); _CORDIC(6, 163);
     static uint16_t ph1;
-    static int32_t fdc;
-    int16_t o = fdc >> 8;
+    int16_t o = fm_dc >> 8;
     // Frequency = phase difference, minus IF and tuning offset. A phase difference is only known within +/-180 degrees (+/-3.9kHz), so
     // the range is centred on half of the previous frequency: this follows peaks of the modulation up to about +/-5kHz.
     static int16_t ac1;
@@ -336,7 +310,7 @@ static inline __attribute__((always_inline)) int16_t demod_am_fm(int16_t i, int1
     ac = ((int16_t)(ph - ph1 - ((o + c) << 2)) >> 2) + c;
     ac1 = ac;
     ph1 = ph;
-    fdc += ac;  // 5Hz high-pass
+    fm_dc += ac;  // 5Hz high-pass
     if(odd){
       uint16_t m = i; if(weak) m >>= 3;  // = 1.64 * magnitude
       fm_summ += m;
@@ -350,9 +324,9 @@ static inline __attribute__((always_inline)) int16_t demod_am_fm(int16_t i, int1
     int16_t d = lp - l1; l1 = lp;
     ac = lp;                       // treble lift (maximum +7dB at 2kHz, +9dB at 3kHz), compensates the loss in the output filter
     uint8_t tr = fm_treble;
-    if(tr & 4) ac += d;
-    if(tr & 2) ac += d >> 1;
-    if(tr & 1) ac += d >> 2;
+    if(tr & 4) ac += d >> 1;
+    if(tr & 2) ac += d >> 2;
+    if(tr & 1) ac += d >> 3;
     if(filt){                      // FM has no CPU time left for the IIR filters: first order low-pass instead
       static int16_t l2;
       l2 += (ac - l2) >> ((filt > 2) ? 2 : 1);
@@ -397,7 +371,7 @@ static inline __attribute__((always_inline)) int16_t slow_dsp(int16_t ac, const 
   if((mode != FM) && (mode != CW)){
     static int16_t l1;
     int16_t d = ac - l1; l1 = ac;
-    ac += (int16_t)(d * rx_treble) >> 2;
+    ac += (int16_t)(d * (int8_t)((uint8_t)(rx_treble * 5) / 2 - 6)) >> 4;  // the decimation and output filters are flat since version 33; same tone as before for every value of rx_treble (-0.38 .. 0.69)
   }
   // from here the audio has 2 additional bits of resolution, these are used by the noise-shaper in the output stage
   if(agc || mode == FM){
@@ -530,41 +504,160 @@ static volatile uint8_t pwm[4];    // next PWM values for steps 2, 4, 6, 0
 extern "C" void __attribute__((signal, used)) process();
 extern "C" void __attribute__((signal, used)) tx_isr(){ tx_ptr(); }
 
+// Receive filters, in the memory of the transmit reverb
+struct rx_mem_t {
+  int16_t h[2][32];   // [0] = I, [1] = Q: last 16 ADC samples (FM). Circular: every sample is stored twice at a distance of 16, so the last 16 samples are always available in one piece
+  int16_t s[2][4];    // I, Q: previous ADC samples for the first decimation filter
+  int16_t a[3][6];    // I, Q, audio: state of the half-band filters
+};
+#define rxm  (*(rx_mem_t*)rev)
+static_assert(sizeof(rx_mem_t) <= sizeof(rev), "rx_mem_t");
+#define PUT(p, v)  { int16_t v_ = (v); (p)[0] = v_; (p)[16] = v_; }
+
+// Half-band filter 0..3400Hz, -47dB from 4400Hz (elliptic, 9th order), made of two chains of two all-pass sections:
+// y[n] = x[n-1] + c * (x[n] - y[n-1]). 110 cycles; a FIR filter needs more than twice as much.
+// a = chain(a), b = chain(b). Decimation: a = newest, b = previous sample, the output is a + b (gain 2). Interpolation: a = b = input, the outputs are a, then b.
+#define AP_SECTION(x, off, c) \
+    "ldd  r16, Z+" #off "      \n\t" \
+    "ldd  r17, Z+" #off "+1    \n\t" \
+    "movw r18, " #x "          \n\t" \
+    "sub  r18, r16             \n\t" \
+    "sbc  r19, r17             \n\t" \
+    "ldi  r20, " #c "          \n\t" \
+    "mul  r18, r20             \n\t" \
+    "mov  r18, r1              \n\t" \
+    "mulsu r19, r20            \n\t" \
+    "add  r0, r18              \n\t" \
+    "adc  r1, r21              \n\t" \
+    "add  r0, r26              \n\t" \
+    "adc  r1, r27              \n\t" \
+    "movw " #x ", r0           \n\t" \
+    "std  Z+" #off ", r0       \n\t" \
+    "std  Z+" #off "+1, r1     \n\t"
+#define AP_INPUT(xl, xh, off) \
+    "ldd  r26, Z+" #off "      \n\t" \
+    "ldd  r27, Z+" #off "+1    \n\t" \
+    "std  Z+" #off ", " #xl "  \n\t" \
+    "std  Z+" #off "+1, " #xh " \n\t"
+extern "C" void __attribute__((naked, used, noinline)) ap_core()
+{
+  asm volatile(
+    "clr  r21 \n\t"
+    AP_INPUT(r24, r25, 0)  AP_SECTION(r24, 2, 36)   "movw r26, r16 \n\t"  AP_SECTION(r24, 4, 187)
+    AP_INPUT(r22, r23, 6)  AP_SECTION(r22, 8, 114)  "movw r26, r16 \n\t"  AP_SECTION(r22, 10, 237)
+    "clr  r1  \n\t"
+    "ret      \n\t");
+}
+static inline __attribute__((always_inline)) void halfband(int16_t& a, int16_t& b, int16_t* state)
+{
+  register int16_t ra asm("r24") = a; register int16_t rb asm("r22") = b;
+  asm volatile("call ap_core" : "+r" (ra), "+r" (rb) : "z" (state) : "r0", "r16", "r17", "r18", "r19", "r20", "r21", "r26", "r27");
+  a = ra; b = rb;
+}
+
+// Symmetrical FIR filter: acc + sum(c[k] * (x[k] + y[-1 - k])), 26 cycles per pair of taps
+extern "C" void __attribute__((naked, used, noinline)) fir_core()
+{
+  asm volatile(
+    "push r28             \n\t"
+    "push r29             \n\t"
+    "movw r28, r18        \n\t"
+    "clr  r21             \n\t"
+    "1: ld r18, X+        \n\t"
+    "ld   r19, X+         \n\t"
+    "ld   r1, -Y          \n\t"
+    "ld   r0, -Y          \n\t"
+    "add  r18, r0         \n\t"
+    "adc  r19, r1         \n\t"
+    "lpm  r20, Z+         \n\t"
+    "mulsu r20, r18       \n\t"
+    "sbc  r24, r21        \n\t"   // sign extension: carry = bit 15 of the product
+    "add  r22, r0         \n\t"
+    "adc  r23, r1         \n\t"
+    "adc  r24, r21        \n\t"
+    "muls r20, r19        \n\t"
+    "add  r23, r0         \n\t"
+    "adc  r24, r1         \n\t"
+    "dec  r25             \n\t"
+    "brne 1b              \n\t"
+    "clr  r1              \n\t"
+    "pop  r29             \n\t"
+    "pop  r28             \n\t"
+    "ret                  \n\t");
+}
+static inline __attribute__((always_inline)) __int24 fir(const int16_t* px, const int16_t* py, const int8_t* pc, uint8_t pairs, __int24 acc0)
+{
+  register __int24 acc asm("r22") = acc0;
+  register uint8_t n asm("r25") = pairs;
+  register const int16_t* y asm("r18") = py;
+  asm volatile("call fir_core" : "+r" (acc), "+r" (n), "+r" (y), "+x" (px), "+z" (pc) :: "r0", "r20", "r21");
+  return acc;
+}
+
+// Decimation in FM with filter 'Full': 31250 -> 7812.5Hz in one step. Flat up to +/-4kHz including the loss in the op-amps, -50dB for a station
+// on the next channel (10kHz). I and Q are sampled alternately: an even number of taps for I and an odd number for Q gives both the same delay.
+#define FM_I  16
+#define FM_Q  15
+const int8_t fir_fm_i[] PROGMEM = { 1, -1, -3, -3, 2, 12, 24, 32 };    // outer to inner pair, sum = 64
+const int8_t fir_fm_q[] PROGMEM = { 0, -2, -3, -1, 6, 18, 29 };         // centre = 34
+#define FIR_FM_Q0  34
 static uint8_t tc = 0;
 #define FM_WIDE  ((mode == FM) && !filt)
-static inline int16_t decim(const volatile uint16_t* x, int16_t* s, bool wide, bool avg)
-{
-  int16_t a = x[0] - 511, b = x[2] - 511, c = x[4] - 511, d = (avg ? smp[0] : x[6]) - 511;
-  if(avg){ int16_t p = s[4]; s[4] = d; d = (c + d) / 2; c = (b + c) / 2; b = (a + b) / 2; a = (p + a) / 2; }
-  int16_t zb0 = (b + (s[0] + a) * 3 + s[1]) >> 1; s[0] = d; s[1] = c;
-  int16_t za0 = (d + (b + c) * 3 + a) >> 1;
-  int16_t y = s[2] + zb0;
-  y = (wide) ? y << 2 : za0 + y * 3 + s[3];
-  s[2] = za0; s[3] = zb0;
-  return y;
-}
+
 void process()
 {
-  static int16_t ac3;
-  static int16_t ozd1, ozd2, ozi1, ozi2, ocomb; static uint8_t ne;
-  if(_init){ ac3 = 0; ozd1 = 0; ozd2 = 0; ozi1 = 0; ozi2 = 0; ocomb = 0; _init = 0; }
-  int16_t od1 = ac3 - ozd1; // Comb section
-  ocomb = od1 - ozd2;
-  if(tc++ == 0) interrupts();
-  ozd2 = od1; ozd1 = ac3;
-  static int16_t qs[5], is[5];
-  int16_t q_ac2 = decim(&smp[1], qs, FM_WIDE, false);
-  int16_t i_ac2 = decim(&smp[2], is, FM_WIDE, true);
-  for(uint8_t k = 0; k != 4; k++){
-    ozi2 = ozi1 + ozi2;          // Integrator section
-    ozi1 = ocomb + ozi1;
-    int16_t o = ozi2 + ne;
-    ne = o & 0x7f;
-    pwm[k] = min(max((o >> 7) + 128, 0), 255);
+  static int16_t ac3, y1;
+  static uint8_t m, ne;
+  if(_init){ ac3 = 0; _init = 0; }
+  if(tc++ == 0) interrupts();    // the calculation takes longer than one step: allow the next steps during it, tc prevents recursion
+  uint16_t smp1 = smp[1], smp2 = smp[2];  // these are overwritten by the next steps (after 16us, 32us) before they are used below
+  // Output: 7812.5 -> 15625Hz with a half-band filter, -> 31250Hz with the average of two samples; first order noise-shaping: the rounding
+  // error of the 8-bit PWM is carried to the next sample
+  {
+    int16_t y[4];
+    y[1] = y[3] = ac3 << 2;
+    halfband(y[1], y[3], rxm.a[2]);
+    y[0] = (y1 + y[1]) >> 1;
+    y[2] = (y[1] + y[3]) >> 1;
+    y1 = y[3];
+    for(uint8_t k = 0; k != 4; k++){
+      int16_t o = y[k] + ne;
+      ne = o & 0x1f;
+      pwm[k] = min(max((o >> 5) + 128, 0), 255);
+    }
+  }
+  m = (m + 1) & 15;
+  int16_t i_ac2, q_ac2;
+  if(FM_WIDE){
+    uint8_t k = (m & 3) * 4;
+    int16_t* p = &rxm.h[1][k];
+    PUT(p + 0, smp1 - 512); PUT(p + 1, smp[3] - 512); PUT(p + 2, smp[5] - 512); PUT(p + 3, smp[7] - 512);
+    __int24 a = fir(p + 5, p + 20, fir_fm_q, 7, (__int24)(int16_t)p[12] * FIR_FM_Q0);
+    q_ac2 = a >> ((fm_att2) ? 4 : 2);
+    p = &rxm.h[0][k];
+    PUT(p + 0, smp2 - 512); PUT(p + 1, smp[4] - 512); PUT(p + 2, smp[6] - 512); PUT(p + 3, smp[0] - 512);
+    a = fir(p + 4, p + 20, fir_fm_i, 8, 0);
+    i_ac2 = a >> ((fm_att2) ? 4 : 2);
+  } else {
+    // First decimation filter, 31250 -> 15625Hz: -41dB from 12.2kHz, I and Q equal within -59dB
+    int16_t* s = rxm.s[1];
+    uint16_t a = smp1, b = smp[3], c = smp[5], d = smp[7];
+    int16_t u = ((int16_t)((((uint16_t)s[0] + b) << 2) + ((uint16_t)s[1] + a) * 15 + (uint16_t)s[2] * 22 - 511 * 60U)) >> 2;
+    int16_t v = ((int16_t)((((uint16_t)s[2] + d) << 2) + (a + c) * 15 + b * 22 - 511 * 60U)) >> 2;
+    s[0] = b; s[1] = c; s[2] = d;
+    halfband(v, u, rxm.a[1]);
+    q_ac2 = u + v;
+    s = rxm.s[0];
+    a = smp2, b = smp[4], c = smp[6], d = smp[0];
+    u = ((int16_t)(((uint16_t)s[0] + b) + ((uint16_t)s[1] + a) * 9 + ((uint16_t)s[2] + (uint16_t)s[3]) * 20 - 511 * 60U)) >> 2;
+    v = ((int16_t)(((uint16_t)s[2] + d) + ((uint16_t)s[3] + c) * 9 + (a + b) * 20 - 511 * 60U)) >> 2;
+    s[0] = a; s[1] = b; s[2] = c; s[3] = d;
+    halfband(v, u, rxm.a[0]);
+    i_ac2 = u + v;
   }
   int16_t ac;
   if(mode == FM){  // FM, AM: no side-band rejection needed, so skip Hilbert transform
-    if(fm_att2){ i_ac2 >>= 2; q_ac2 >>= 2; }
+    if(fm_att2 && !FM_WIDE){ i_ac2 >>= 2; q_ac2 >>= 2; }
     ac3 = slow_dsp(demod_am_fm(i_ac2, q_ac2, FM), FM);
     tc--;
     return;
@@ -573,22 +666,17 @@ void process()
     uint8_t sr = att2; if(sr) sr--;
     ac = demod_am_fm(i_ac2 >> sr, q_ac2 >> sr, AM);
   } else {
-  int16_t qh;
-  {
-    q_ac2 >>= att2;  // digital gain control
-    static int16_t vq[2][7];  // Process Q (down-sampled) samples; only even delays are used, so even and odd samples have their own delay-line (halves the data moves)
-    static uint8_t odd;
-    odd ^= 1; int16_t *v = vq[odd];  // v[0..6] = q delayed by 14, 12, 10, 8, 6, 4, 2
-    // Hilbert transform, BasicDSP model:  outi= fir(inl,  0, 0, 0, 0, 0,  0,  0, 1,   0, 0,   0, 0,  0, 0, 0, 0); outq = fir(inr, 2, 0, 8, 0, 21, 0, 79, 0, -79, 0, -21, 0, -8, 0, -2, 0) / 128;
-    int16_t d1 = v[2] - v[5], d2 = v[3] - v[4];
-    qh = (((v[0] - q_ac2) + (v[1] - v[6]) * 4) >> 6) + ((d1 + d2) >> 3) + ((d1 * 5 - d2) >> 7) + (d2 >> 1); // Hilbert transform, 43dB side-band rejection in 650..3400Hz (@8kSPS) when used in image-rejection scenario; (Hilbert transform require 4 additional bits)
-    v[0] = v[1]; v[1] = v[2]; v[2] = v[3]; v[3] = v[4]; v[4] = v[5]; v[5] = v[6]; v[6] = q_ac2;
-  }
-  i_ac2 >>= att2;  // digital gain control
-  static int16_t vi[8]; static uint8_t vn;  // I delay-line (circular), delay of 7 to match Hilbert transform on Q branch
-  vi[vn] = i_ac2; vn = (vn + 1) & 7;
-  int16_t i = vi[vn];
-  ac = -i - qh;
+    // Hilbert transform: the same all-pass chains as in the half-band filter, shifted by a quarter of the sample frequency (z^2 -> -z^2, so every
+    // second pair of samples is inverted). Rejection of the other side-band 47dB from 250 to 3650Hz (a FIR filter of the same length: from 650Hz)
+    static int16_t state[2][6], q1; static uint8_t n;
+    uint8_t sr = att2; if(!sr) sr = 1;  // digital gain control; att2 = 0 is done afterwards, strong signals would not fit in the filter
+    i_ac2 >>= sr; q_ac2 >>= sr;
+    int16_t x = i_ac2, y = q1; q1 = q_ac2;
+    if(++n & 2){ x = -x; y = -y; }
+    halfband(x, y, state[n & 1]);
+    ac = x + y;
+    if(!(n & 2)) ac = -ac;
+    if(!att2) ac = min(max(ac, -16000), 16000) << 1;
   }
   ac3 = slow_dsp(ac, mode);  //inverting I and Q helps dampening a feedback-loop between PWM out and ADC inputs
 
