@@ -203,7 +203,7 @@ volatile int16_t i, q;
 // AM/FM detector on the complex signal (i, q). The carrier is expected at RX_IF_AM/RX_IF_FM, hence is not affected by the AC-coupling of the ADC inputs.
 // CORDIC (vectoring) is used to obtain magnitude (AM) and phase (FM) with shifts and additions only.
 static int16_t rx_level;
-volatile uint8_t fm_treble = 3;    // FM RX treble: 0 = dark .. 4 = flat after the detector, 5..7 = lifted to compensate the output filter
+volatile uint8_t fm_treble = 3;    // FM RX treble: 0 = dark .. 7 = +8dB at 3kHz
 volatile int16_t fm_off = 0;       // measured carrier position; unit 0.477Hz, negative when above the LO
 static int32_t fm_dc;              // sum of the frequency, for fm_off
 volatile uint16_t fm_level = 0;    // average carrier magnitude (unattenuated by att2); about 25000 when the ADC just clips
@@ -280,6 +280,13 @@ static inline __attribute__((always_inline)) int16_t demod_am_fm(int16_t i, int1
     q += (mul8s(q, iq_gain) + mul8s(i, iq_phase)) >> 1;
 #endif
   }
+#ifdef RX_AC_EQ
+  if(mode == AM){  // the same correction for AM: one side-band crosses the LO, where the high-pass turns its phase, which distorts the envelope
+    static int16_t si, sq;
+    si += i - _SHR(si, 6); si = min(max(si, -24000), 24000); i += si >> 2;
+    sq += q - _SHR(sq, 6); sq = min(max(sq, -24000), 24000); q += sq >> 2;
+  }
+#endif
   uint16_t ph = 0;  // 65536 = 360 degrees
   uint8_t weak = 0;
   if(mode == AM){
@@ -339,7 +346,7 @@ static inline __attribute__((always_inline)) int16_t demod_am_fm(int16_t i, int1
   return ac;
 }
 
-volatile uint8_t rx_treble = 4;     // SSB/AM RX treble: 0 = off .. 7 = +12dB at 3kHz, compensates the loss in the op-amps, decimation and output filters
+volatile uint8_t rx_treble = 4;     // SSB/AM RX treble: 0 = -7dB .. 7 = +7dB at 3kHz; 2 = flat, above compensates the loss in the op-amps
 static inline __attribute__((always_inline)) int16_t slow_dsp(int16_t ac, const uint8_t mode)
 {
   static uint8_t absavg256cnt;
@@ -502,12 +509,18 @@ static volatile uint16_t smp[8];   // ADC samples, index = step: I on even steps
 static volatile uint8_t pwm[4];    // next PWM values for steps 2, 4, 6, 0
 
 extern "C" void __attribute__((signal, used)) process();
-extern "C" void __attribute__((signal, used)) tx_isr(){ tx_ptr(); }
+extern "C" void __attribute__((signal, used)) tx_isr()
+{
+  tx_ptr();
+#ifdef DEBUG
+  numSamples++;
+#endif
+}
 
 // Receive filters, in the memory of the transmit reverb
 struct rx_mem_t {
   int16_t h[2][32];   // [0] = I, [1] = Q: last 16 ADC samples (FM). Circular: every sample is stored twice at a distance of 16, so the last 16 samples are always available in one piece
-  int16_t s[2][4];    // I, Q: previous ADC samples for the first decimation filter
+  int16_t s[8];       // I (4), Q (3): previous ADC samples for the first decimation filter
   int16_t a[3][6];    // I, Q, audio: state of the half-band filters
 };
 #define rxm  (*(rx_mem_t*)rev)
@@ -594,23 +607,29 @@ static inline __attribute__((always_inline)) __int24 fir(const int16_t* px, cons
   return acc;
 }
 
-// Decimation in FM with filter 'Full': 31250 -> 7812.5Hz in one step. Flat up to +/-4kHz including the loss in the op-amps, -50dB for a station
-// on the next channel (10kHz). I and Q are sampled alternately: an even number of taps for I and an odd number for Q gives both the same delay.
-#define FM_I  16
-#define FM_Q  15
-const int8_t fir_fm_i[] PROGMEM = { 1, -1, -3, -3, 2, 12, 24, 32 };    // outer to inner pair, sum = 64
-const int8_t fir_fm_q[] PROGMEM = { 0, -2, -3, -1, 6, 18, 29 };         // centre = 34
-#define FIR_FM_Q0  34
+// Decimation in FM with filter 'Full': 31250 -> 7812.5Hz in one step. With the op-amps: -3dB at 3kHz, -7dB at 4kHz, about -50dB for a station on the
+// next channel (10kHz). A narrower filter rejects that station better, but wide stations (4kHz deviation) get noisy from S7 down.
+// I and Q are sampled alternately: an even number of taps for I (16) and an odd number for Q (15) gives both the same delay.
+const int8_t fir_fm_i[] PROGMEM = { 2, 0, -3, -5, -1, 11, 25, 35 };    // outer to inner pair, sum = 64
+const int8_t fir_fm_q[] PROGMEM = { 1, -2, -4, -3, 5, 18, 31 };        // centre = 36
+#define FIR_FM_Q0  36
 static uint8_t tc = 0;
 #define FM_WIDE  ((mode == FM) && !filt)
 
 void process()
 {
-  static int16_t ac3, y1;
-  static uint8_t m, ne;
-  if(_init){ ac3 = 0; _init = 0; }
+  static int16_t ac3, y1;  // previous audio sample, previous output of the interpolation filter
+  static uint8_t m, ne;    // position in the delay line, rounding error of the PWM
+#ifdef CAT_STREAMING
+  //while (!( UCSR0A & (1<<UDRE0)));  // wait for empty buffer
+  if(cat_streaming){ uint8_t out = (ac3 >> 2) + 128; if(out == ';') out++; Serial.write(out); }  //UDR0 = (uint8_t)(ac3 + 128);   // from:  https://www.xanthium.in/how-to-avr-atmega328p-microcontroller-usart-uart-embedded-programming-avrgcc
+#endif // CAT_STREAMING
+#ifdef DEBUG
+  numSamples += 8;
+#endif
+  if(_init){ ac3 = 0; for(uint8_t k = 0; k != 8; k++) rxm.s[k] = 511; _init = 0; }  // no pulse at the start
+  uint16_t smp1 = smp[1], smp2 = smp[2];  // the next steps (after 16us, 32us) overwrite these before they are used below
   if(tc++ == 0) interrupts();    // the calculation takes longer than one step: allow the next steps during it, tc prevents recursion
-  uint16_t smp1 = smp[1], smp2 = smp[2];  // these are overwritten by the next steps (after 16us, 32us) before they are used below
   // Output: 7812.5 -> 15625Hz with a half-band filter, -> 31250Hz with the average of two samples; first order noise-shaping: the rounding
   // error of the 8-bit PWM is carried to the next sample
   {
@@ -632,22 +651,23 @@ void process()
     uint8_t k = (m & 3) * 4;
     int16_t* p = &rxm.h[1][k];
     PUT(p + 0, smp1 - 512); PUT(p + 1, smp[3] - 512); PUT(p + 2, smp[5] - 512); PUT(p + 3, smp[7] - 512);
-    __int24 a = fir(p + 5, p + 20, fir_fm_q, 7, (__int24)(int16_t)p[12] * FIR_FM_Q0);
-    q_ac2 = a >> ((fm_att2) ? 4 : 2);
     p = &rxm.h[0][k];
     PUT(p + 0, smp2 - 512); PUT(p + 1, smp[4] - 512); PUT(p + 2, smp[6] - 512); PUT(p + 3, smp[0] - 512);
-    a = fir(p + 4, p + 20, fir_fm_i, 8, 0);
+    __int24 a = fir(p + 4, p + 20, fir_fm_i, 8, 0);
     i_ac2 = a >> ((fm_att2) ? 4 : 2);
+    p = &rxm.h[1][k];
+    a = fir(p + 5, p + 20, fir_fm_q, 7, (__int24)p[12] * FIR_FM_Q0);
+    q_ac2 = a >> ((fm_att2) ? 4 : 2);
   } else {
     // First decimation filter, 31250 -> 15625Hz: -41dB from 12.2kHz, I and Q equal within -59dB
-    int16_t* s = rxm.s[1];
+    int16_t* s = &rxm.s[4];
     uint16_t a = smp1, b = smp[3], c = smp[5], d = smp[7];
     int16_t u = ((int16_t)((((uint16_t)s[0] + b) << 2) + ((uint16_t)s[1] + a) * 15 + (uint16_t)s[2] * 22 - 511 * 60U)) >> 2;
     int16_t v = ((int16_t)((((uint16_t)s[2] + d) << 2) + (a + c) * 15 + b * 22 - 511 * 60U)) >> 2;
     s[0] = b; s[1] = c; s[2] = d;
     halfband(v, u, rxm.a[1]);
     q_ac2 = u + v;
-    s = rxm.s[0];
+    s = rxm.s;
     a = smp2, b = smp[4], c = smp[6], d = smp[0];
     u = ((int16_t)(((uint16_t)s[0] + b) + ((uint16_t)s[1] + a) * 9 + ((uint16_t)s[2] + (uint16_t)s[3]) * 20 - 511 * 60U)) >> 2;
     v = ((int16_t)(((uint16_t)s[2] + d) + ((uint16_t)s[3] + c) * 9 + (a + b) * 20 - 511 * 60U)) >> 2;
@@ -661,6 +681,11 @@ void process()
     ac3 = slow_dsp(demod_am_fm(i_ac2, q_ac2, FM), FM);
     tc--;
     return;
+  }
+  {  // remove the offset of the ADC (5Hz high-pass): it gives a whistle of 800Hz on weak AM stations, and the AGC would see it as a signal
+    static __int24 di, dq;
+    i_ac2 -= (int16_t)(di >> 8); di += i_ac2;
+    q_ac2 -= (int16_t)(dq >> 8); dq += q_ac2;
   }
   if(mode == AM){
     uint8_t sr = att2; if(sr) sr--;

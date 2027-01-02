@@ -153,10 +153,8 @@ void switch_rxtx(uint8_t tx_enable){
     }
 #endif //TX_DELAY
   tx = tx_enable;
+  memset(rev, 0, sizeof(rev));  // TX: no tail of the previous transmission in the reverb; RX: the receive filters use the same memory
   if(tx_enable){  // tx
-#ifdef TX_REVERB
-    memset(rev, 0, sizeof(rev));  // no tail of the previous transmission
-#endif
     _centiGain = centiGain;  // backup AGC setting
 #ifdef SEMI_QSK
     semi_qsk_timeout = 0;

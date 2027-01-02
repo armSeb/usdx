@@ -2,7 +2,7 @@
 #pragma once
 
 #define VERSION   "1.02x"  // version of the original firmware; settings in EEPROM are reset when this changes
-#define RELEASE   "V32"    // our own version, shown at power-on; increase it with every release
+#define RELEASE   "V33"    // our own version, shown at power-on; increase it with every release
 
 // Configuration switches; remove/add a double-slash at line-start to enable/disable a feature; to save space disable e.g. CAT, DIAG, KEYER
 //#define DIAG             1   // Hardware diagnostics on startup (only disable when your rig is working)
@@ -55,7 +55,7 @@
 #define RX_LOW_IF        1   // AM/FM RX: tune LO below the carrier, so that the carrier is not removed by the AC-coupling in front of the ADC
 #define RX_IF_AM       800   // AM carrier position in Hz (LO = freq - RX_IF_AM)
 #define RX_IF_FM       170   // FM carrier position in Hz (LO = freq - RX_IF_FM)
-#define RX_AC_EQ         1   // FM RX: compensates the high-pass of the ADC coupling (0.1uF into 10k||10k = 318Hz); disable when your hardware is DC-coupled
+#define RX_AC_EQ         1   // FM, AM RX: compensates the high-pass of the ADC coupling (0.1uF into 10k||10k = 318Hz); disable when your hardware is DC-coupled
 #define FM_OFFSET_METER  1   // FM RX: S-meter mode "Custom" shows the measured carrier position in Hz (RX_IF_FM = on frequency)
 #define FM_AUTO_ATT      1   // FM RX: switches the attenuator on (-20dB) when the ADC is about to clip; clipping gives a loud noise in FM
 #define FM_AFC           1   // FM RX: follows stations that are up to 1.2kHz off frequency (automatic frequency control)

@@ -142,7 +142,7 @@ volatile uint8_t reverb = 0;           // 0 = off, 1..4 = reverb level
 #define REV_N1 145                     // two comb filters with different delays (37ms, 29ms)
 #define REV_N2 113
 #define REV_GAIN(r)  (3 * (r))         // echo level
-static int8_t rev[REV_N1 + REV_N2];     // during RX this memory is used by the receive filters (rx_mem)
+static int8_t rev[REV_N1 + REV_N2];    // during RX this memory is used by the receive filters (rx_mem)
 #define rev1  rev
 #define rev2  (&rev[REV_N1])
 inline int8_t rev_comb(int8_t* p, int16_t x)  // returns delayed sample, stores input + 5/8 of the delayed sample
@@ -174,6 +174,7 @@ inline int16_t mic_reverb(int16_t in)  // in: sum of 4 ADC samples (0..4092); re
 }
 #else
 #define mic_reverb(x)  0
+static int8_t rev[184];                // memory of the receive filters (rx_mem)
 #endif //TX_REVERB
 
 volatile uint8_t tx_treble = 4;        // TX treble: 0 = off .. 7 = +12dB at 3kHz; for a dull microphone
