@@ -259,7 +259,7 @@ static inline void fm_step(uint8_t step)
 }
 static inline __attribute__((always_inline)) int16_t demod_am_fm(int16_t i, int16_t q, const uint8_t mode)  // AM: i, q have one additional bit of resolution. Called with a constant mode, this saves CPU time
 {
-  rx_level = (abs(i) + abs(q)) >> ((mode == AM) ? 1 : 0);  // carrier level for S-meter/squelch; average is 1.27 * magnitude, as for SSB
+  if(mode == AM) rx_level = (abs(i) + abs(q)) >> 1;  // carrier level for S-meter/squelch; average is 1.27 * magnitude, as for SSB
   static uint8_t odd;
   if(mode == FM){
     odd = ~odd;             // for the measurements half of the samples is sufficient, saves CPU time
@@ -268,8 +268,11 @@ static inline __attribute__((always_inline)) int16_t demod_am_fm(int16_t i, int1
     static int16_t si, sq;  // leaky integrators: y = x + 2*pi*318/7812 * sum(x), moves the 318Hz high-pass corner to 20Hz
     // clipped strong signals close to the LO charge the integrators beyond 16 bits, so saturate (a wrap-around gives loud noise)
     i -= fm_di; q -= fm_dq;
+    rx_level = abs(i) + abs(q);  // without the ADC offset: one ADC step of it reads as S4
     si += i - _SHR(si + fm_ri, 6); si = min(max(si, -24000), 24000); i += si >> 2;
     sq += q - _SHR(sq + fm_rq, 6); sq = min(max(sq, -24000), 24000); q += sq >> 2;
+#else
+    rx_level = abs(i) + abs(q);
 #endif
     if(!filt){  // compensates (with FIR_FM) the loss and the phase shift in the op-amps (82k, 1nF: 1.9kHz low-pass)
       static int16_t i1, q1;
@@ -650,9 +653,9 @@ void process()
   if(FM_WIDE){
     uint8_t k = (m & 3) * 4;
     int16_t* p = &rxm.h[1][k];
-    PUT(p + 0, smp1 - 512); PUT(p + 1, smp[3] - 512); PUT(p + 2, smp[5] - 512); PUT(p + 3, smp[7] - 512);
+    PUT(p + 0, smp1 - 511); PUT(p + 1, smp[3] - 511); PUT(p + 2, smp[5] - 511); PUT(p + 3, smp[7] - 511);
     p = &rxm.h[0][k];
-    PUT(p + 0, smp2 - 512); PUT(p + 1, smp[4] - 512); PUT(p + 2, smp[6] - 512); PUT(p + 3, smp[0] - 512);
+    PUT(p + 0, smp2 - 511); PUT(p + 1, smp[4] - 511); PUT(p + 2, smp[6] - 511); PUT(p + 3, smp[0] - 511);
     __int24 a = fir(p + 4, p + 20, fir_fm_i, 8, 0);
     i_ac2 = a >> ((fm_att2) ? 4 : 2);
     p = &rxm.h[1][k];
