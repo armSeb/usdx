@@ -138,23 +138,28 @@ bool squelch_open = true;
 static int16_t _adc;
 
 #ifdef TX_REVERB
-volatile uint8_t reverb = 0;           // 0 = off, 1..4 = reverb level in steps of 6dB
-volatile uint8_t echo = 0;             // 0 = off, 1..4 = echo level (-12, -6, -2, 0dB); takes the place of the reverb
+volatile uint8_t reverb = 0;           // 0 = off, 1..15 = reverb level
+volatile uint8_t echo = 0;             // 0 = off, 1..15 = echo level; takes the place of the reverb
+const uint8_t fx_level[] PROGMEM = { 4, 5, 7, 10, 13, 18, 24, 32, 43, 58, 78, 105, 141, 190, 255 };  // -36..0dB in steps of 2.6dB
 
 #define REV_N1 145                     // reverb: two comb filters with different delays (37ms, 29ms)
 #define REV_N2 113
 typedef struct { int16_t p, s; } adpcm_t;  // previous sample, step
-typedef struct {                       // echo: 1536 samples of 3 bits (ADPCM) = 393ms
-  adpcm_t enc, dec;
-  uint16_t ein, eout;                  // peak level of microphone and echo
-  uint16_t i; uint8_t n;               // position in the ring buffer, position in the byte
+typedef struct {                       // memory of the effects, they run at half the sample-rate to save RAM and CPU time
+  int16_t ap1[4], ap2[4];              // all-pass filters
+  int16_t dc, w, e, y;                 // high-pass, input and output of the effect, previous output
+  uint8_t odd;
+  uint8_t n1, n2;                      // reverb: positions in the delay lines
+  adpcm_t enc, dec;                    // echo: 1536 samples of 3 bits (ADPCM) = 393ms
+  uint8_t ein, eout;                   // peak level of microphone and echo
+  uint8_t g;                           // 0..252, fades the echo in and out
   uint8_t b2, b1;                      // the two bytes in use
-  uint8_t g;                           // 0..63, fades the echo in and out
+  uint8_t n; uint16_t i;               // position in the byte, position in the ring buffer
   uint8_t size[384], sign[192];        // ring buffer: size of the step (2 bits), sign (1 bit)
-} echo_mem_t;
-static uint8_t rev[sizeof(echo_mem_t)];  // memory for reverb or echo; during RX it is used by the receive filters (rx_mem)
-#define rev1  ((int8_t*)rev)
-#define rev2  ((int8_t*)&rev[REV_N1])
+} fx_mem_t;
+static uint8_t rev[sizeof(fx_mem_t)];  // cleared at the start of a transmission; during RX it is used by the receive filters (rx_mem)
+#define rev1  ((int8_t*)r->size)
+#define rev2  ((int8_t*)&r->size[REV_N1])
 int8_t __attribute__((noinline)) rev_comb(int8_t* p, int16_t x)  // returns delayed sample, stores input + 5/8 of the delayed sample
 {
   int8_t c = *p;
@@ -162,7 +167,41 @@ int8_t __attribute__((noinline)) rev_comb(int8_t* p, int16_t x)  // returns dela
   *p = min(max(x, -127), 127);
   return c;
 }
-int16_t __attribute__((noinline)) adpcm(adpcm_t* a, uint8_t m, uint8_t sign)  // next sample; encoder and decoder do exactly the same
+int16_t __attribute__((naked, noinline)) allpass2(int16_t* p, int16_t x, int16_t y, uint8_t a)
+{ // two all-pass filters: p[1] = (x - p[1]) * a / 256 + p[0]; p[0] = x; the same for p[2], p[3] and y; returns the last result
+  asm volatile(
+    "movw r30, r24        \n\t"
+    "movw r24, r20        \n\t"   // y
+    "set                  \n\t"
+    "1:                   \n\t"
+    "ld   r20, Z          \n\t"
+    "ldd  r21, Z+1        \n\t"
+    "st   Z, r22          \n\t"
+    "std  Z+1, r23        \n\t"
+    "ldd  r0, Z+2         \n\t"
+    "sub  r22, r0         \n\t"
+    "ldd  r0, Z+3         \n\t"
+    "sbc  r23, r0         \n\t"
+    "mul  r22, r18        \n\t"
+    "add  r20, r1         \n\t"
+    "ldi  r19, 0          \n\t"
+    "adc  r21, r19        \n\t"
+    "mulsu r23, r18       \n\t"
+    "add  r20, r0         \n\t"
+    "adc  r21, r1         \n\t"
+    "std  Z+2, r20        \n\t"
+    "std  Z+3, r21        \n\t"
+    "adiw r30, 4          \n\t"
+    "movw r22, r24        \n\t"
+    "brtc 2f              \n\t"
+    "clt                  \n\t"
+    "rjmp 1b              \n\t"
+    "2:                   \n\t"
+    "movw r24, r20        \n\t"
+    "clr  r1              \n\t"
+    "ret                  \n\t");
+}
+int16_t __attribute__((noinline)) adpcm(adpcm_t* a, uint8_t m, uint8_t sign)  // returns the change of the signal, adapts the step; same for encoder and decoder
 {
   int16_t s = a->s, e = s >> 1;
   if(!m) s -= _SHR(s, 3);              // ends at 7 in every pause, this synchronises the decoder
@@ -177,35 +216,38 @@ int16_t __attribute__((noinline)) adpcm(adpcm_t* a, uint8_t m, uint8_t sign)  //
   }
   if(s > 1023) s = 1023;
   a->s = s;
-  if(sign) e = -e;
-  return a->p += e - _SHR(a->p, 3);
-}
-void __attribute__((noinline)) peak(uint16_t* e, int16_t x)  // unit 1/4, falls to a quarter in 90ms
-{
-  uint16_t a = (uint16_t)abs(x) << 2, b = *e;
-  *e = (a >= b) ? a : b - (b >> 8) - 1;
+  return (sign) ? -e : e;
 }
 // Echo: what was said last is repeated once, and only when the microphone is silent (12dB below the sound in the memory), so it
-// never covers the voice. The work is divided over two calls, SSB has little CPU time left.
-int16_t __attribute__((noinline)) echo_get(echo_mem_t* r, int16_t x)  // x: input, for the silence detector
+// never covers the voice. The step of the ADPCM is the measure of the level. The work is divided over two calls, SSB has little CPU time left.
+static inline __attribute__((always_inline)) int16_t echo_get(fx_mem_t* r)
 {
-  uint16_t i = r->i;
-  if(!r->n){ r->b2 = r->size[i]; if(!(i & 1)) r->b1 = r->sign[i >> 1]; }
-  int16_t w = adpcm(&r->dec, r->b2 & 3, r->b1 & 1);
-  peak(&r->ein, x);
-  peak(&r->eout, w);
+  if(!r->n){
+    uint16_t i = r->i;
+    r->b2 = r->size[i];
+    if(!(i & 1)) r->b1 = r->sign[i >> 1];
+    if(!(i & 7)){ r->ein -= (r->ein + 7) >> 3; r->eout -= (r->eout + 7) >> 3; }  // falls to a quarter in 90ms
+  }
+  int16_t p = r->dec.p;
+  p += adpcm(&r->dec, r->b2 & 3, r->b1 & 1) - _SHR(p, 3);
+  r->dec.p = p;
+  uint8_t a = r->enc.s >> 2, b = r->dec.s >> 2;
+  if(a > r->ein) r->ein = a;
+  if(b > r->eout) r->eout = b;
   uint8_t g = r->g;
   if(r->ein < (r->eout >> 2)){ if(g != 63) g++; } else g -= (uint8_t)(g + 3) >> 2;
   r->g = g;
-  return mul8(w, (uint8_t)(g * echo) >> 2);
+  return mul8(p, g << 2);
 }
-void __attribute__((noinline)) echo_put(echo_mem_t* r, int16_t x)
+static inline __attribute__((always_inline)) void echo_put(fx_mem_t* r, int16_t x)
 {
-  int16_t s = r->enc.s, d = x - r->enc.p + _SHR(r->enc.p, 3);
+  int16_t s = r->enc.s, p = r->enc.p;
+  p -= _SHR(p, 3);
+  x -= p;
   uint8_t m = 0, sign = 0;
-  if(d < 0){ d = -d; sign = 0x80; }
-  while((m != 3) && (d >= s)){ d -= s; m++; }
-  adpcm(&r->enc, m, sign);
+  if(x < 0){ x = -x; sign = 0x80; }
+  while((m != 3) && (x >= s)){ x -= s; m++; }
+  r->enc.p = p + adpcm(&r->enc, m, sign);
   r->b2 = (r->b2 >> 2) | (m << 6);
   r->b1 = (r->b1 >> 1) | sign;
   if(++r->n == 4){
@@ -217,40 +259,31 @@ void __attribute__((noinline)) echo_put(echo_mem_t* r, int16_t x)
     r->i = i;
   }
 }
-static inline __attribute__((always_inline)) echo_mem_t* echo_mem()
+int16_t __attribute__((noinline)) mic_reverb(int16_t in)  // in: -2048..2047; returns the reverb or echo only
 {
-  echo_mem_t* r = (echo_mem_t*)rev; asm("" : "+r" (r));  // hides the address from the compiler: access with a pointer saves flash
-  return r;
-}
-inline int16_t mic_reverb(int16_t in)  // in: sum of 4 ADC samples (0..4092); returns the reverb or echo only
-{
-  if(!(reverb | echo)) return 0;
-  static int16_t sum = 4096, dc, x1, lp, wet, wet1, y1; static uint8_t n1, n2; static bool odd;
-  odd = !odd;
-  if(odd){                             // this runs at half the sample-rate, which saves RAM and CPU time
-    int16_t x = (sum >> 1) - 2048 - _SHR(dc, 4); dc += x;  // high-pass
-    lp = x + x1; x1 = x;               // low-pass: notes above 2kHz fold back at this sample-rate ("metallic")
-    sum = in;
-    wet1 = wet;
-    if(echo) echo_put(echo_mem(), lp);
-  } else {
-    sum += in;
-    int16_t w;
-    if(echo) w = echo_get(echo_mem(), lp);
-    else {
-      w = rev_comb(&rev1[n1], lp >> 3) - rev_comb(&rev2[n2], lp >> 3);
-      if(++n1 == REV_N1) n1 = 0;
-      if(++n2 == REV_N2) n2 = 0;
-      w = mul8(w, 12 << reverb);
-    }
-    wet1 = (wet + w) >> 1;             // interpolate
-    wet = w;
+  fx_mem_t* r = (fx_mem_t*)rev; asm("" : "+b" (r));  // hides the address from the compiler: access with a pointer saves flash
+  // The sample-rate is halved and doubled with half-band filters of two all-pass filters each: flat up to 1.8kHz, -24dB from 2.4kHz
+  if(r->odd ^= 1){
+    if(echo) echo_put(r, r->w);
+    return allpass2(r->ap1, in, r->y, 160);
   }
-  int16_t y = wet1 + y1; y1 = wet1;    // low-pass: removes the mirror tones of the half sample-rate
+  int16_t y = r->y = r->e, w = r->ap1[1];
+  y = allpass2(r->ap2, in, y, 41);
+  w += r->ap2[1];
+  w -= _SHR(r->dc, 3); r->dc += w;     // high-pass 80Hz
+  r->w = w;
+  if(echo) w = mul8(echo_get(r) >> 1, pgm_read_byte(&fx_level[echo - 1]));
+  else {
+    w >>= 3;
+    w = rev_comb(&rev1[r->n1], w) - rev_comb(&rev2[r->n2], w);
+    if(++r->n1 == REV_N1) r->n1 = 0;
+    if(++r->n2 == REV_N2) r->n2 = 0;
+    w = mul8(w << 1, pgm_read_byte(&fx_level[reverb - 1]));
+  }
+  r->e = w;
   return y;
 }
 #else
-#define mic_reverb(x)  0
 static int8_t rev[184];                // memory of the receive filters (rx_mem)
 #endif //TX_REVERB
 
@@ -258,11 +291,16 @@ volatile uint8_t tx_treble = 4;        // TX treble: 0 = off .. 7 = +12dB at 3kH
 int16_t mic_proc(int16_t in)           // in: 0..4092; returns the signal without offset, limited to the range of the ADC
 {
   static int16_t x1;
-  int16_t e = mic_reverb(in);          // the echo gets no treble, that would amplify its false tones
   in -= 2048;
   int16_t d = in - x1; x1 = in;
-  in += ((int16_t)(d * tx_treble) >> 2) + e;
-  return min(max(in, -2048), 2047);
+  in += (int16_t)(d * tx_treble) >> 2;
+  in = min(max(in, -2048), 2047);
+#ifdef TX_REVERB
+  if(!(reverb | echo)) return in;
+  in += mic_reverb(in);                // the effects get the same treble as the voice
+  in = min(max(in, -2048), 2047);
+#endif
+  return in;
 }
 
 volatile uint8_t roger = 0;            // roger beep enabled

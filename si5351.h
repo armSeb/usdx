@@ -147,11 +147,17 @@ public:
     pll_regs[7] = BB0(msp2);
   }
 
+  static inline __attribute__((always_inline)) int32_t _shr12(int32_t x)  // x >> 12 in 18 cycles, the compiler makes a loop of 84 cycles
+  {
+    int32_t y; uint8_t k = 16;
+    asm volatile("mul %B1, %2 \n\t mov %A0, r1 \n\t mul %C1, %2 \n\t or %A0, r0 \n\t mov %B0, r1 \n\t mulsu %D1, %2 \n\t or %B0, r0 \n\t mov %C0, r1 \n\t lsl r1 \n\t sbc %D0, %D0 \n\t clr r1" : "=&r" (y) : "a" (x), "a" (k) : "r0");
+    return y;
+  }
+  uint32_t _dp_neg;           // TX_NEG * _dp_mul
   volatile uint16_t _dp_mul;  // PLL steps per phase step (65536 = 360 degrees per TX sample), 4096 times enlarged
   inline void FAST phase_calc_fast(uint16_t dp, bool lsb)  // same as freq_calc_fast(), for a phase step + TX_NEG of the SSB transmitter
   {
-    int32_t d = ((uint32_t)dp * _dp_mul - (uint32_t)TX_NEG * _dp_mul);
-    d >>= 12;
+    int32_t d = _shr12((uint32_t)dp * _dp_mul - _dp_neg);
     if(lsb) d = -d;
     uint32_t msb128 = _msb128 + d;
     uint16_t msp1 = _msa128min512 + (uint16_t)(msb128 >> 16);
@@ -238,6 +244,7 @@ public:
       _msb128=((uint64_t)(fvcoa % fxtal)*_MSC*128) / fxtal;
       _df_mul = ((uint64_t)d * _MSC * 128 * 1024) / fxtal;
       _dp_mul = ((uint64_t)d * 128 * 4096 * 7812) / fxtal;
+      _dp_neg = (uint32_t)TX_NEG * _dp_mul;
   }
 
   void freqb(uint32_t fout){  // Set a CLK2 to fout Hz (on PLLB)

@@ -2,7 +2,7 @@
 #pragma once
 
 #define VERSION   "1.02x"  // version of the original firmware; settings in EEPROM are reset when this changes
-#define RELEASE   "V35"    // our own version, shown at power-on; increase it with every release
+#define RELEASE   "V36"    // our own version, shown at power-on; increase it with every release
 
 // Configuration switches; remove/add a double-slash at line-start to enable/disable a feature; to save space disable e.g. CAT, DIAG, KEYER
 //#define DIAG             1   // Hardware diagnostics on startup (only disable when your rig is working)
@@ -63,7 +63,7 @@
 #define FM_DEEMPH        1   // FM RX de-emphasis: 0 = off (bright), 1 = 860Hz corner, 2 = 360Hz corner (dark)
 #define FM_DEV        3000   // FM TX: maximum deviation in Hz (CB standard: 2000); menu "FM Mic Gain" sets the maximum microphone gain
 #define ROGER_BEEP       1   // SSB/AM/FM TX: two-tone beep when PTT is released, menu "Roger Beep"
-#define TX_REVERB        1   // SSB/AM/FM TX: effects on the microphone, menu "Reverb" 0 (off) .. 4 and "Echo" 0 (off) .. 4; uses 0.6kB RAM (shared with the RX filters)
+#define TX_REVERB        1   // SSB/AM/FM TX: effects on the microphone, menu "Reverb" and "Echo" 0 (off) .. 15; uses 0.6kB RAM (shared with the RX filters)
 #define CW_INTERMEDIATE  1   // CW decoder shows intermediate characters (only available for LCD and F_MCU at 20M), sequences like:  EIS[HV] EIUF EAW[JP] EARL TMO TMG[ZQ] TND[BX] TNK[YC], may be good to learn CW; a full list of possible sequences:  EISH5 EISV3 EIUF EIUU2 EAWJ1 EAWP EARL TMOO0 TMOO9 TMOO8 TMGZ7 TMGQ TNDB6 TNDX TNKY TNKC
 //#define F_XTAL  20000000   // Enable this for uSDXDuO, 20MHz SI5351 crystal
 //#define TX_CLK0_CLK1   1   // Enable this for uSDXDuO, i.e. when PA is driven by CLK0, CLK1 (not CLK2); NTX pin may be used for enabling the TX path (this is like RX pin, except that RX may also be used as attenuator)

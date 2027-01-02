@@ -380,7 +380,7 @@ int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
     case MOX:     paramAction(action, mox, 0x35, F("MOX"), NULL, 0, 2, false); break;
 #endif
 #ifdef TX_REVERB
-    case REVERB:  extraParam(action, reverb, 0, 0x36, F("Reverb"), NULL, 4, 0); break;
+    case REVERB:  extraParam(action, reverb, 0, 0x36, F("Reverb"), NULL, 15, 0); break;
 #endif
     case FMGAIN:  extraParam(action, fm_gain, 1, 0x37, F("FM Mic Gain"), NULL, 8, 3); break;
 #ifdef ROGER_BEEP
@@ -394,7 +394,7 @@ int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
     case RXTREB:  extraParam(action, rx_treble, 6, 0x3C, F("SSB/AM Treble"), NULL, 7, 4); break;
     case TXTREB:  extraParam(action, tx_treble, 7, 0x3D, F("TX Treble"), NULL, 7, 4); break;
 #ifdef TX_REVERB
-    case ECHO_LEVEL: extraParam(action, echo, 12, 0x3E, F("Echo"), NULL, 4, 0); break;
+    case ECHO_LEVEL: extraParam(action, echo, 12, 0x3E, F("Echo"), NULL, 15, 0); break;
 #endif
 #ifdef CW_MESSAGE
     case CWINTERVAL: paramAction(action, cw_msg_interval, 0x41, F("CQ Interval"), NULL, 0, 60, false); break;
