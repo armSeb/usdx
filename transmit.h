@@ -100,6 +100,7 @@ void ptt_poll()  // transmits as long as PTT (or the straight key) is pressed
   cw_msg_event = 0;  // clear cw message event
 #endif //CW_MESSAGE
 #ifdef SWR_METER
+  if(pa_linear == 2){ calibrate_pa(); return; }
   stimer = millis() + 300;  // the SWR measurement takes 40ms: not during CW elements, these would get longer
 #endif
   switch_rxtx((mode <= USB) ? 2 : 1);  // SSB: 2 lets the noise gate switch the carrier off at the first sample without voice

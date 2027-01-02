@@ -2,7 +2,7 @@
 #pragma once
 
 #define VERSION   "1.02x"  // version of the original firmware; settings in EEPROM are reset when this changes
-#define RELEASE   "V36"    // our own version, shown at power-on; increase it with every release
+#define RELEASE   "V37"    // our own version, shown at power-on; increase it with every release
 
 // Configuration switches; remove/add a double-slash at line-start to enable/disable a feature; to save space disable e.g. CAT, DIAG, KEYER
 //#define DIAG             1   // Hardware diagnostics on startup (only disable when your rig is working)
@@ -164,6 +164,18 @@ static const uint32_t f_core = F_CPU;  // clock that the Arduino core was built 
 #ifndef F_MCU
 #define F_MCU 20000000  // 20MHz ATMEGA328P crystal
 #endif
+
+// Pin functions of Arduino as single instructions: saves flash; all pin numbers are constants. The PWM of the pins is controlled by TCCR1A.
+#define PORT_REG(p)  (*(((p) < 8) ? &PORTD : ((p) < 14) ? &PORTB : &PORTC))
+#define DDR_REG(p)   (*(((p) < 8) ? &DDRD : ((p) < 14) ? &DDRB : &DDRC))
+#define PIN_REG(p)   (*(((p) < 8) ? &PIND : ((p) < 14) ? &PINB : &PINC))
+#define PIN_MASK(p)  (1 << (((p) < 8) ? (p) : ((p) < 14) ? (p) - 8 : (p) - 14))
+static inline __attribute__((always_inline)) void pin_write(uint8_t pin, uint8_t value){ if(value) PORT_REG(pin) |= PIN_MASK(pin); else PORT_REG(pin) &= ~PIN_MASK(pin); }
+static inline __attribute__((always_inline)) uint8_t pin_read(uint8_t pin){ return (PIN_REG(pin) & PIN_MASK(pin)) ? HIGH : LOW; }
+static inline __attribute__((always_inline)) void pin_mode(uint8_t pin, uint8_t m){ if(m == OUTPUT) DDR_REG(pin) |= PIN_MASK(pin); else { DDR_REG(pin) &= ~PIN_MASK(pin); pin_write(pin, m == INPUT_PULLUP); } }
+#define digitalWrite  pin_write
+#define digitalRead   pin_read
+#define pinMode       pin_mode
 
 extern char __bss_end;
 static int freeMemory(){ char* sp = reinterpret_cast<char*>(SP); return sp - &__bss_end; }  // see: http://www.nongnu.org/avr-libc/user-manual/malloc.html

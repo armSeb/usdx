@@ -1,6 +1,48 @@
 // Use of the menu with the encoder: navigation, change of a value and what has to be done after a change
 #pragma once
 
+// Output amplitude of the PA at 17 values of the PA bias (0, 16 .. 240, 255; at most PA Bias max), measured with the SWR meter
+#define EE_PA  ((uint8_t*)E2END - 40)
+uint16_t pa_curve(const uint8_t* t, uint8_t p){ t += p >> 4; return t[0] * 16 + (t[1] - t[0]) * (p & 15); }
+
+void build_lut()  // PWM value of the PA bias for every amplitude 0..255; SSB: 0..128 with compressor
+{
+  uint8_t t[17];
+  for(uint8_t k = 0; k != 17; k++) t[k] = (pa_linear == 1) ? eeprom_read_byte(EE_PA + k) : min(k * 16, 255);
+  uint8_t p = pwm_min;
+  uint16_t a0 = pa_curve(t, p), a1 = pa_curve(t, pwm_max) - a0;
+  for(uint16_t i = 0; i != 256; i++){
+    uint16_t x = i, d = 255;
+    if(mode <= USB){ x = i * (2 + ssb_comp); d = 256 + i * ssb_comp; if(x > d) x = d; }  // weak sounds become up to 1 + ssb_comp / 2 times louder
+    x = (uint32_t)a1 * x / d + a0;
+    while((p < pwm_max) && (pa_curve(t, p) < x)) p++;
+    lut[i] = p;
+  }
+}
+
+void calibrate_pa()  // transmits a carrier with increasing PA bias; use a dummy load
+{
+  switch_rxtx(255);
+  set_dsp(dummy);
+  uint8_t v = 0;
+  for(uint16_t k = 0; k != 17; k++){
+    OCR1BL = min(k * 16, pwm_max);
+    delay(50); wdt_reset();
+    uint16_t s = 0;
+    for(uint8_t i = 0; i != 8; i++) s += analogRead(PIN_FWD);
+    if(s > 32) s += 96;                // the detector diode loses some voltage
+    v = max(v, min(s >> 4, 255));
+    eeprom_update_byte(EE_PA + k, v);
+  }
+  switch_rxtx(0);
+  pa_linear = (v > 20);                // no power measured: off
+  paramAction(SAVE, PA_LINEAR);
+  build_lut();
+  menu = PA_LINEAR; menumode = 1;      // show the result
+  paramAction(UPDATE_MENU, menu);
+  while(!_digitalRead(DIT)) wdt_reset();  // until PTT is released
+}
+
 void reset_mode_settings()  // default tuning step and filter for the current mode
 {
   if(mode != CW) stepsize = STEP_1k; else stepsize = STEP_500;
@@ -13,20 +55,15 @@ void recall_vfo()  // makes frequency and mode of the selected VFO active
   freq = vfo[vfosel%2];
   mode = vfomode[vfosel%2];
   reset_mode_settings();
+  build_lut();
 }
 
 void save_vfo_mode()  // stores the mode in the selected VFO
 {
   vfomode[vfosel%2] = mode;
+  build_lut();
   paramAction(SAVE, (vfosel%2) ? MODEB : MODEA);
   si5351.iqmsa = 0;  // enforce PLL reset
-}
-
-//refresh LUT based on pwm_min, pwm_max
-void build_lut()
-{
-  for(uint16_t i = 0; i != 256; i++)    // refresh LUT based on pwm_min, pwm_max
-    lut[i] = (i * (pwm_max - pwm_min)) / 255 + pwm_min;
 }
 
 void apply_menu_value()  // called after the value of the current menu item has changed
@@ -49,9 +86,7 @@ void apply_menu_value()  // called after the value of the current menu item has 
 #endif
   if(menu == ATT) set_att(); // post-handling ATT parameter
 #ifdef TX_ENABLE
-  if((menu == PWM_MIN) || (menu == PWM_MAX)){
-    build_lut();
-  }
+  build_lut();
 #endif
   if(menu == CWTONE){
     if(dsp_cap){ cw_offset = (cw_tone == 0) ? tones[0] : tones[1]; paramAction(SAVE, CWOFF); }

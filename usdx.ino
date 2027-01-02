@@ -105,6 +105,7 @@ void setup()
   prev_bandval = bandval;
   vox = false;  // disable VOX
   nr = 0; // disable NR
+  if(pa_linear == 2) pa_linear = 0;  // no measurement after power-on
   rit = false;  // disable RIT
   freq = vfo[vfosel%2];
   mode = vfomode[vfosel%2];
