@@ -186,8 +186,7 @@ void switch_rxtx(uint8_t tx_enable){
   }
   if((!dsp_cap) && (!tx_enable) && vox) set_dsp(dummy); //hack: for SSB mode, disable dsp_rx during vox mode enabled as it slows down the vox loop too much!
   interrupts();
-  ADCSRA &= ~(1 << ADATE);               // the ADC stays on, otherwise its reference voltage drops
-  if(tx_enable){ ADMUX = admux[2]; if(mode != CW) ADCSRA |= (1 << ADATE) | (1 << ADSC); }  // the ADC converts the microphone signal continuously
+  if(tx_enable) ADMUX = admux[2];
   else _init = 1;
 #ifdef CW_DECODER
   if((cwdec) && (mode == CW)){ filteredstate = tx_enable; dec2(); }
@@ -255,7 +254,6 @@ void switch_rxtx(uint8_t tx_enable){
       if(!vox) if(cat_active){ DDRC |= (1<<2); } // enable PC2, so that ADC2 is pulled-down so that CAT TX is not disrupted via mic input
 #endif
   }
-  if(!tx_enable){ ADMUX = admux[0]; ADCSRA |= (1 << ADSC); delayMicroseconds(21); }  // the receiver starts with a new result
   OCR2A = ((F_CPU / 64) / ((!tx_enable) ? F_SAMP_RX : (mode == CW) ? F_SAMP_TX_CW : F_SAMP_TX)) - 1;
   TIMSK2 |= (1 << OCIE2A);  // enable timer compare interrupt TIMER2_COMPA_vect
 }
