@@ -3,12 +3,20 @@
 
 // Output amplitude of the PA at 17 values of the PA bias (0, 16 .. 240, 255; at most PA Bias max), measured with the SWR meter
 #define EE_PA  ((uint8_t*)E2END - 40)
-uint16_t pa_curve(const uint8_t* t, uint8_t p){ t += p >> 4; return t[0] * 16 + (t[1] - t[0]) * (p & 15); }
+uint16_t pa_curve(const int16_t* t, uint8_t p){ t += p >> 4; return t[0] * 16 + (t[1] - t[0]) * (p & 15); }
 
 void build_lut()  // PWM value of the PA bias for every amplitude 0..255; SSB: 0..128 with compressor
 {
-  uint8_t t[17];
-  for(uint8_t k = 0; k != 17; k++) t[k] = (pa_linear == 1) ? eeprom_read_byte(EE_PA + k) : min(k * 16, 255);
+  int16_t t[17];
+  uint8_t cal = pa_linear & 3;
+  if(eeprom_read_byte(EE_PA) == 255) cal = 0;  // never measured
+  for(int8_t k = 16; k >= 0; k--){
+    uint8_t v = eeprom_read_byte(EE_PA + k);
+    int16_t y = v + 36 - 10 * cal;     // the detector diode of the SWR meter loses an unknown voltage, here 0.43, 0.3 or 0.16V
+    if(v < 14 && k < 15){ y = 2 * t[k + 1] - t[k + 2]; if(y < 0) y = 0; }  // the meter sees nothing yet: straight line
+    t[k] = (cal) ? y : k * 16;
+  }
+  gate_t = (cal && vox_thresh) ? 52 + 4 * min(vox_thresh, 32) : 0;
   uint8_t p = pwm_min;
   uint16_t a0 = pa_curve(t, p), a1 = pa_curve(t, pwm_max) - a0;
   for(uint16_t i = 0; i != 256; i++){
@@ -35,7 +43,7 @@ void calibrate_pa()  // transmits a carrier with increasing PA bias; use a dummy
     eeprom_update_byte(EE_PA + k, v);
   }
   switch_rxtx(0);
-  pa_linear = (v > 20);                // no power measured: off
+  pa_linear = (v > 20) ? 2 : 0;        // no power measured: off
   paramAction(SAVE, PA_LINEAR);
   build_lut();
   menu = PA_LINEAR; menumode = 1;      // show the result

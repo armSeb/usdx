@@ -267,9 +267,9 @@ static uint8_t pwm_max = 128;  // PWM value for which PA reaches its maximum:   
 #endif
 
 constexpr char offon_label[] PROGMEM = "OFF|ON";
-constexpr char pa_label[] PROGMEM = "OFF|ON|CAL: PTT";
+constexpr char pa_label[] PROGMEM = "OFF|1|2|3|CAL: PTT";
 static uint8_t ssb_comp = 2;   // SSB speech compressor: 0 = off .. 6 = 12dB
-static uint8_t pa_linear = 0;  // 1 = PA curve measured with calibrate_pa(), 2 = measures at the next PTT
+static uint8_t pa_linear = 0;  // 1..3 = gentle..full correction with the PA curve measured by calibrate_pa(), 4 = measures at the next PTT
 #if(F_MCU > 16000000)
 constexpr char filt_label[] PROGMEM = "Full|3000|2400|1800|500|200|100|50";
 #else
@@ -416,7 +416,7 @@ int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
     case PWM_MAX: paramAction(action, pwm_max, 0x82, F("PA Bias max"), NULL, pwm_min, 255, false); break;
     case SIFXTAL: paramAction(action, si5351.fxtal, 0x83, F("Ref freq"), NULL, 14000000, 28000000, false); break;
     case IQ_ADJ:  param8(action, rx_ph_q, 0x84, F("IQ Phase"), NULL, 180); break;
-    case PA_LINEAR: extraParam(action, pa_linear, 15, 0x85, F("PA Linear"), pa_label, 2, 0); break;
+    case PA_LINEAR: extraParam(action, pa_linear, 15, 0x85, F("PA Linear"), pa_label, 4, 0); break;
 #ifdef CAL_IQ
     case CALIB:   if(dsp_cap != SDR) paramAction(action, cal_iq_dummy, 0x85, F("IQ Test/Cal."), NULL, 0, 0, false); break;
 #endif

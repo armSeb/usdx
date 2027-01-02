@@ -80,6 +80,24 @@ uint8_t pa_eq(uint8_t t)  // t: wanted PWM value; returns the PWM value for the 
   return (((uint16_t)x << 2) + 128) >> 8;
 }
 
+// Lowers the amplitude in the pauses of the voice. A PA that is not linear is silent there by itself, but a PA with corrected curve also
+// transmits the noise of the microphone.
+uint8_t gate_t = 0;                    // threshold for ssb_s.amp, 0 = off
+static inline __attribute__((always_inline)) uint8_t ssb_gate()
+{
+  static uint16_t env;                 // peak level of the voice, decay time 33ms
+  static uint8_t g;
+  uint8_t a = ssb_s.amp;
+  if(ssb_s.odd){
+    uint8_t e = env >> 8;
+    if(a > e) env = a << 8; else env -= e * 2;
+    e = (gate_t > e) ? gate_t - e : 0;
+    g = (e > 42) ? 0 : 255 - e * 6;
+  }
+  asm("mul %0, %1 \n\t add r0, %0 \n\t mov %0, r1 \n\t clr r1 \n\t adc %0, r1" : "+r" (a) : "r" (g) : "r0");  // a * (g + 1) / 256
+  return a;
+}
+
 #define MIC_ATTEN  0  // 0*6dB attenuation (note that the LSB bits are quite noisy)
 volatile int8_t mox = 0;
 volatile int8_t volume = 12;
@@ -285,7 +303,7 @@ void dsp_tx()
   adc += ADC;
 ADCSRA |= (1 << ADSC);  // causes RFI on QCX-SSB units (not on units with direct biasing); ENABLE this line when using direct biasing!!
   uint16_t dp = ssb(_adc >> MIC_ATTEN); // convert analog input into amplitude and phase steps
-  amp = pa_eq((tx) ? lut[(drive == 8) ? 255 : ssb_s.amp] : 0);
+  amp = pa_eq((tx) ? lut[(drive == 8) ? 255 : ssb_gate()] : 0);
   adc += ADC;
   ADCSRA |= (1 << ADSC);
   si5351.phase_calc_fast(dp, mode != USB);  // calculate SI5351 registers
