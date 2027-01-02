@@ -8,8 +8,9 @@ struct ssb_t {
   int16_t i1;                // 12: Q one sample ago
   uint16_t ph1;              // 14: previous phase
   uint8_t odd;               // 16
-  uint8_t amp;               // 17: amplitude, 128 = full output, before compressor and PA curve
-  int16_t p[2][5];           // 18: all-pass filters for even and odd samples
+  uint8_t gain;              // 17: microphone gain / 256, set by ssb_level()
+  uint8_t amp;               // 18: amplitude, 128 = full output, before compressor and PA curve
+  int16_t p[2][5];           // 19: all-pass filters for even and odd samples
 } ssb_s;
 
 #define SSB_BIAS  96    // residual carrier, -27dB: without voice the frequency stays at the dial frequency instead of following the noise
@@ -59,13 +60,13 @@ uint16_t __attribute__((naked, noinline)) ssb(int16_t in)  // in: microphone sam
     "add  r20, r22        \n\t"
     "adc  r21, r23        \n\t"
     ST_("r21", "r20", 0)
-    // elliptic low-pass 2.9kHz: two all-pass filters in parallel, ya = (x - ya1) * K1 + x1 and y = (x - y2) * K2 + (x1 - y1) * (1 + K3) + x2
+    // elliptic low-pass 3.2kHz: two all-pass filters in parallel, ya = (x - ya1) * K1 + x1 and y = (x - y2) * K2 + (x1 - y1) * (1 + K3) + x2
     LD_("r23", "r22", 2)           // x1
     ST_("r25", "r24", 2)
     "movw r20, r24        \n\t"
     SUBM_("r21", "r20", 6)
     SUBM_("r25", "r24", 10)
-    "ldi  r18, 30         \n\t"    // K1
+    "ldi  r18, 125        \n\t"    // K1
     MUL8_("r21", "r20", "r18")
     "add  r20, r22        \n\t"
     "adc  r21, r23        \n\t"
@@ -79,11 +80,11 @@ uint16_t __attribute__((naked, noinline)) ssb(int16_t in)  // in: microphone sam
     "sbc  r23, r21        \n\t"
     "add  r24, r22        \n\t"
     "adc  r25, r23        \n\t"
-    "ldi  r20, 190        \n\t"    // K2
+    "ldi  r20, 200        \n\t"    // K2
     MUL8_("r19", "r18", "r20")
     "add  r24, r18        \n\t"
     "adc  r25, r19        \n\t"
-    "ldi  r20, 41         \n\t"    // K3
+    "ldi  r20, 142        \n\t"    // K3
     MUL8_("r23", "r22", "r20")
     "add  r24, r22        \n\t"
     "adc  r25, r23        \n\t"
@@ -97,7 +98,7 @@ uint16_t __attribute__((naked, noinline)) ssb(int16_t in)  // in: microphone sam
     "add  r30, r20        \n\t"
     "adc  r31, r27        \n\t"
     "lpm  r19, Z+         \n\t"
-    "lpm  r18, Z          \n\t"
+    "lds  r18, %[s]+17    \n\t"
     "rjmp 2f              \n"
     "1: lsl r24           \n\t"
     "rol  r25             \n\t"
@@ -126,8 +127,8 @@ uint16_t __attribute__((naked, noinline)) ssb(int16_t in)  // in: microphone sam
     "1:                   \n\t"
     // Two all-pass filters with a phase difference of 90 degrees at 80..3000Hz (other sideband: -40dB). Every section:
     // y[n] = a * (x[n] + y[n-2]) - x[n-2], hence even and odd samples have their own states: input and outputs two samples ago.
-    "ldi  r30, lo8(%[s]+18) \n\t"
-    "ldi  r31, hi8(%[s]+18) \n\t"
+    "ldi  r30, lo8(%[s]+19) \n\t"
+    "ldi  r31, hi8(%[s]+19) \n\t"
     "lds  r19, %[s]+16    \n\t"
     "ldi  r20, 10         \n\t"
     "eor  r19, r20        \n\t"
@@ -258,7 +259,7 @@ uint16_t __attribute__((naked, noinline)) ssb(int16_t in)  // in: microphone sam
     "lsl  r0              \n\t"
     "rol  r1              \n\t"
     "mov  r19, r1         \n"
-    "3: sts %[s]+17, r19  \n\t"
+    "3: sts %[s]+18, r19  \n\t"
     // phase step
     "movw r24, r20        \n\t"
     "lds  r18, %[s]+14    \n\t"

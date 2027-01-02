@@ -60,6 +60,8 @@ static inline __attribute__((always_inline)) int16_t mul8s(int16_t x, int8_t m) 
 #define F_SAMP_TX_CW 4800   // sidetone only
 #define F_SAMP_TX 7800      // SSB, FM and AM: 7812.5Hz in practice
 
+#define FAST_ENTRY  asm volatile("" ::: "r5")  // in a function that uses many registers: these are saved directly, 2us faster than with the shared routine of -mcall-prologues
+
 uint8_t lut[256];
 volatile uint8_t amp;
 volatile uint8_t vox_thresh = (1 << 2);
@@ -80,19 +82,25 @@ uint8_t pa_eq(uint8_t t)  // t: wanted PWM value; returns the PWM value for the 
   return (((uint16_t)x << 2) + 128) >> 8;
 }
 
-// Lowers the amplitude in the pauses of the voice. A PA that is not linear is silent there by itself, but a PA with corrected curve also
-// transmits the noise of the microphone.
+// Level of the voice. Peaks above full output take the microphone gain down by up to 15dB, it returns in about a second to the value of TX Drive
+// and never exceeds it. With a corrected PA curve the amplitude is lowered in the pauses: otherwise the noise of the microphone is transmitted,
+// a PA that is not corrected is silent there by itself.
 uint8_t gate_t = 0;                    // threshold for ssb_s.amp, 0 = off
-static inline __attribute__((always_inline)) uint8_t ssb_gate()
+static inline __attribute__((always_inline)) uint8_t ssb_level()
 {
-  static uint16_t env;                 // peak level of the voice, decay time 33ms
-  static uint8_t g;
+  static uint16_t env;                 // peak level of the voice, decay time 130ms
+  static uint8_t g, n;
   uint8_t a = ssb_s.amp;
   if(ssb_s.odd){
-    uint8_t e = env >> 8;
-    if(a > e) env = a << 8; else env -= e * 2;
-    e = (gate_t > e) ? gate_t - e : 0;
-    g = (e > 42) ? 0 : 255 - e * 6;
+    if(++n & 1){                       // one of the two every 512us
+      if(a > 160) ssb_s.gain -= ssb_s.gain >> 4;
+      else if((n & 31) == 1) ssb_s.gain = min(ssb_s.gain + 1, pgm_read_byte(&ssb_gain[drive * 2 + 1]));
+    } else {
+      uint8_t e = env >> 8;
+      if(a > e) env = a << 8; else env -= e;
+      e = (gate_t > e) ? gate_t - e : 0;
+      g = (e > 31) ? 0 : 255 - e * 8;
+    }
   }
   asm("mul %0, %1 \n\t add r0, %0 \n\t mov %0, r1 \n\t clr r1 \n\t adc %0, r1" : "+r" (a) : "r" (g) : "r0");  // a * (g + 1) / 256
   return a;
@@ -231,6 +239,7 @@ static inline __attribute__((always_inline)) void echo_put(fx_mem_t* r, int16_t 
 }
 int16_t __attribute__((noinline)) mic_reverb(int16_t in)  // in: -2048..2047; returns the reverb or echo only
 {
+  FAST_ENTRY;
   fx_mem_t* r = (fx_mem_t*)rev; asm("" : "+b" (r));  // hides the address from the compiler: access with a pointer saves flash
   // The sample-rate is halved and doubled with half-band filters of two all-pass filters each: flat up to 1.8kHz, -24dB from 2.4kHz
   if(r->odd ^= 1){
@@ -294,26 +303,28 @@ inline int16_t mic_fx(int16_t in)
 }
 
 void dsp_tx()
-{ // jitter dependent things first
+{ // jitter dependent things first. After a change check that this function has no jump to __prologue_saves__, otherwise use FAST_ENTRY
   int16_t adc;                         // current ADC sample 10-bits analog input, NOTE: first ADCL, then ADCH
   adc = ADC;
-  ADCSRA |= (1 << ADSC);
+  uint8_t start = ADCSRA | (1 << ADSC);  // starts the next conversion
+  ADCSRA = start;
   OCR1BL = amp;
   si5351.SendPLLRegisterBulk();        // submit frequency registers to SI5351 over 731kbit/s I2C (takes 54us)
   adc += ADC;
-ADCSRA |= (1 << ADSC);  // causes RFI on QCX-SSB units (not on units with direct biasing); ENABLE this line when using direct biasing!!
+ADCSRA = start;  // causes RFI on QCX-SSB units (not on units with direct biasing); ENABLE this line when using direct biasing!!
   uint16_t dp = ssb(_adc >> MIC_ATTEN); // convert analog input into amplitude and phase steps
-  amp = pa_eq((tx) ? lut[(drive == 8) ? 255 : ssb_gate()] : 0);
+  amp = pa_eq((tx) ? lut[ssb_level()] : 0);
   adc += ADC;
-  ADCSRA |= (1 << ADSC);
+  ADCSRA = start;
   si5351.phase_calc_fast(dp, mode != USB);  // calculate SI5351 registers
   adc += ADC;
-  ADCSRA |= (1 << ADSC);
+  ADCSRA = start;
   _adc = mic_fx(adc);
 
 #ifdef CARRIER_COMPLETELY_OFF_ON_LOW
-  if(tx == 1){ OCR1BL = 0; si5351.SendRegister(SI_CLK_OE, TX0RX0); }   // disable carrier
-  if(tx == 255){ si5351.SendRegister(SI_CLK_OE, TX1RX0); } // enable carrier
+  uint8_t t = tx;
+  if(t == 1){ OCR1BL = 0; si5351.SendRegister(SI_CLK_OE, TX0RX0); }   // disable carrier
+  if(t == 255){ si5351.SendRegister(SI_CLK_OE, TX1RX0); } // enable carrier
 #endif
 
 #ifdef MOX_ENABLE

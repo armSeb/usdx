@@ -3,27 +3,29 @@
 
 // Output amplitude of the PA at 17 values of the PA bias (0, 16 .. 240, 255; at most PA Bias max), measured with the SWR meter
 #define EE_PA  ((uint8_t*)E2END - 40)
-uint16_t pa_curve(const int16_t* t, uint8_t p){ t += p >> 4; return t[0] * 16 + (t[1] - t[0]) * (p & 15); }
+static int16_t pa_t[17];
+uint16_t pa_curve(uint8_t p){ int16_t* t = &pa_t[p >> 4]; return t[0] * 16 + (t[1] - t[0]) * (p & 15); }
 
 void build_lut()  // PWM value of the PA bias for every amplitude 0..255; SSB: 0..128 with compressor
 {
-  int16_t t[17];
   uint8_t cal = pa_linear & 3;
   if(eeprom_read_byte(EE_PA) == 255) cal = 0;  // never measured
-  for(int8_t k = 16; k >= 0; k--){
+  int16_t* t = &pa_t[17];
+  for(uint8_t k = 17; k--; ){
     uint8_t v = eeprom_read_byte(EE_PA + k);
     int16_t y = v + 36 - 10 * cal;     // the detector diode of the SWR meter loses an unknown voltage, here 0.43, 0.3 or 0.16V
-    if(v < 14 && k < 15){ y = 2 * t[k + 1] - t[k + 2]; if(y < 0) y = 0; }  // the meter sees nothing yet: straight line
-    t[k] = (cal) ? y : k * 16;
+    if(v < 14 && k < 15){ y = 2 * t[0] - t[1]; if(y < 0) y = 0; }  // the meter sees nothing yet: straight line
+    *--t = (cal) ? y : k * 16;
   }
-  gate_t = (cal && vox_thresh) ? 52 + 4 * min(vox_thresh, 32) : 0;
+  ssb_s.gain = 255;                    // start value, corrected by ssb_level()
+  gate_t = (cal && vox_thresh) ? 32 + 8 * min(vox_thresh, 20) : 0;
   uint8_t p = pwm_min;
-  uint16_t a0 = pa_curve(t, p), a1 = pa_curve(t, pwm_max) - a0;
+  uint16_t a0 = pa_curve(p), a1 = pa_curve(pwm_max) - a0;
   for(uint16_t i = 0; i != 256; i++){
     uint16_t x = i, d = 255;
-    if(mode <= USB){ x = i * (2 + ssb_comp); d = 256 + i * ssb_comp; if(x > d) x = d; }  // weak sounds become up to 1 + ssb_comp / 2 times louder
+    if(mode <= USB){ x = i * (2 + ssb_comp); d = 256 + i * ssb_comp; if(x > d || drive == 8) x = d; }  // weak sounds become up to 1 + ssb_comp / 2 times louder
     x = (uint32_t)a1 * x / d + a0;
-    while((p < pwm_max) && (pa_curve(t, p) < x)) p++;
+    while((p < pwm_max) && (pa_curve(p) < x)) p++;
     lut[i] = p;
   }
 }

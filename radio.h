@@ -155,7 +155,7 @@ void switch_rxtx(uint8_t tx_enable){
   tx = tx_enable;
   memset(rev, 0, sizeof(rev));  // TX: no tail of the previous transmission in the reverb; RX: the receive filters use the same memory
 #ifdef TX_ENABLE
-  ssb_s.odd = 0;                // in step with the effects: ssb_gate() works while these have less to do
+  ssb_s.odd = 0;                // in step with the effects: ssb_level() works while these have less to do
 #endif
   if(tx_enable){  // tx
     _centiGain = centiGain;  // backup AGC setting
