@@ -93,20 +93,30 @@ void powerDown()
   do { wdt_enable(WDTO_15MS); for(;;); } while(0);  // soft reset by trigger watchdog timeout
 }
 
+// Lists of labels are one string in flash, separated by '|'; this saves 300 bytes of RAM compared with arrays of strings
+constexpr uint8_t _NL(const char* s){ return (*s) ? _NL(s + 1) + (*s == '|') : 1; }  // number of labels
+void print_label(const char* s, uint8_t i)  // prints label i
+{
+  for(char c; (c = pgm_read_byte(s++)); ){
+    if(c == '|'){ if(!i--) return; }
+    else if(!i) lcd.print(c);
+  }
+}
+
 void show_banner(){
   lcd.setCursor(0, 0);
 #ifdef QCX
   lcd.print(F("QCX"));
-  const char* cap_label[] = { "SSB", "DSP", "SDR" };
-  if(ssb_cap || dsp_cap){ lcd.print('-'); lcd.print(cap_label[dsp_cap]); }
+  static constexpr char cap_label[] PROGMEM = "SSB|DSP|SDR";
+  if(ssb_cap || dsp_cap){ lcd.print('-'); print_label(cap_label, dsp_cap); }
 #else
   lcd.print(F("uSDX"));
 #endif //QCX
   lcd.print('\x01'); lcd_blanks(); lcd_blanks();
 }
 
-const char* vfosel_label[] = { "A", "B"/*, "Split"*/ };
-const char* mode_label[5] = { "LSB", "USB", "CW ", "FM ", "AM " };
+constexpr char vfosel_label[] PROGMEM = "A|B";
+constexpr char mode_label[] PROGMEM = "LSB|USB|CW |FM |AM ";
 
 inline void display_vfo(int32_t f){
   lcd.setCursor(0, 1);
@@ -125,7 +135,7 @@ inline void display_vfo(int32_t f){
     if(scale == (int32_t)1e3 || scale == (int32_t)1e6) lcd.print(',');  // Thousands separator
   }
 
-  lcd.print(' '); lcd.print(mode_label[mode]); lcd.print(' ');
+  lcd.print(' '); print_label(mode_label, mode); lcd.print(' ');
   lcd.setCursor(15, 1); lcd.print((vox) ? 'V' : 'R');
 }
 
@@ -185,7 +195,7 @@ void actionCommon(uint8_t action, uint8_t *ptr, uint8_t size){
 }
 
 // changes a value with the encoder and displays it; returns the new value. One function for all types of values, this saves flash
-int32_t paramUpdate(uint8_t action, int32_t value, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray[], int32_t _min, int32_t _max, bool continuous){
+int32_t paramUpdate(uint8_t action, int32_t value, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray, int32_t _min, int32_t _max, bool continuous){
   value += encoder_val;
   encoder_val = 0;
   if(value < _min) value = (continuous) ? _max : _min;
@@ -197,13 +207,13 @@ int32_t paramUpdate(uint8_t action, int32_t value, uint8_t menuid, const __Flash
     if((_min < 0) && (value >= 0)) lcd.print('+');  // add + sign for positive values, in case negative values are supported
     lcd.print(value);
   } else {
-    lcd.print(enumArray[value]);
+    print_label(enumArray, value);
   }
   lcd_blanks(); lcd_blanks(); //lcd.setCursor(0, 1);
   return value;
 }
 
-template<typename T> inline void paramAction(uint8_t action, volatile T& value, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray[], int32_t _min, int32_t _max, bool continuous){
+template<typename T> inline void paramAction(uint8_t action, volatile T& value, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray, int32_t _min, int32_t _max, bool continuous){
   if((action == UPDATE) || (action == UPDATE_MENU)) value = paramUpdate(action, value, menuid, label, enumArray, _min, _max, continuous);
   else actionCommon(action, (uint8_t *)&value, sizeof(value));
 }
@@ -256,53 +266,53 @@ static uint8_t pwm_max = 255;  // PWM value for which PA reaches its maximum: 96
 static uint8_t pwm_max = 128;  // PWM value for which PA reaches its maximum:                                              128 for biasing BS170 directly
 #endif
 
-const char* offon_label[2] = {"OFF", "ON"};
+constexpr char offon_label[] PROGMEM = "OFF|ON";
 #if(F_MCU > 16000000)
-const char* filt_label[N_FILT+1] = { "Full", "3000", "2400", "1800", "500", "200", "100", "50" };
+constexpr char filt_label[] PROGMEM = "Full|3000|2400|1800|500|200|100|50";
 #else
-const char* filt_label[N_FILT+1] = { "Full", "2400", "2000", "1500", "500", "200", "100", "50" };
+constexpr char filt_label[] PROGMEM = "Full|2400|2000|1500|500|200|100|50";
 #endif
-const char* band_label[N_BANDS] = { "160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "11m", "10m", "6m" };
-const char* stepsize_label[] = { "10M", "1M", "0.5M", "100k", "10k", "1k", "0.5k", "100", "10", "1" };
-const char* att_label[] = { "0dB", "-13dB", "-20dB", "-33dB", "-40dB", "-53dB", "-60dB", "-73dB" };
+constexpr char band_label[] PROGMEM = "160m|80m|60m|40m|30m|20m|17m|15m|12m|11m|10m|6m";
+constexpr char stepsize_label[] PROGMEM = "10M|1M|0.5M|100k|10k|1k|0.5k|100|10|1";
+constexpr char att_label[] PROGMEM = "0dB|-13dB|-20dB|-33dB|-40dB|-53dB|-60dB|-73dB";
 #ifdef CLOCK
-const char* smode_label[] = { "OFF", "dBm", "S", "S-bar", "wpm", "Vss", "time" };
+constexpr char smode_label[] PROGMEM = "OFF|dBm|S|S-bar|wpm|Vss|time";
 #else
 #ifdef S_CUSTOM
-const char* smode_label[] = { "OFF", "dBm", "S", "S-bar", "wpm", "Vss", "Custom" };
+constexpr char smode_label[] PROGMEM = "OFF|dBm|S|S-bar|wpm|Vss|Custom";
 #else
 #ifdef VSS_METER
-const char* smode_label[] = { "OFF", "dBm", "S", "S-bar", "wpm", "Vss" };
+constexpr char smode_label[] PROGMEM = "OFF|dBm|S|S-bar|wpm|Vss";
 #else
-const char* smode_label[] = { "OFF", "dBm", "S", "S-bar", "wpm" };
+constexpr char smode_label[] PROGMEM = "OFF|dBm|S|S-bar|wpm";
 #endif
 #endif
 #endif
 #ifdef SWR_METER
-const char* swr_label[] = { "OFF", "FWD-SWR", "FWD-REF", "VFWD-VREF" };
+constexpr char swr_label[] PROGMEM = "OFF|FWD-SWR|FWD-REF|VFWD-VREF";
 #endif
-const char* cw_tone_label[] = { "700", "600" };
+constexpr char cw_tone_label[] PROGMEM = "700|600";
 #ifdef KEYER
-const char* keyer_mode_label[] = { "Iambic A", "Iambic B","Straight" };
+constexpr char keyer_mode_label[] PROGMEM = "Iambic A|Iambic B|Straight";
 #endif
-const char* agc_label[] = { "OFF", "Fast", "Slow" };
+constexpr char agc_label[] PROGMEM = "OFF|Fast|Slow";
 
 #define _N(a) sizeof(a)/sizeof(a[0])
 
-#define N_PARAMS 53  // number of (visible) parameters
+#define N_PARAMS 54  // number of (visible) parameters
 
 #define N_ALL_PARAMS (N_PARAMS+5)  // number of parameters
 
-enum params_t {_NULL, VOLUME, SQUELCH, MODE, FILTER, BAND, STEP, VFOSEL, RIT, AGC, NR, ATT, ATT2, SMETER, SWRMETER, CWDEC, CWTONE, CWOFF, SEMIQSK, KEY_WPM, KEY_MODE, KEY_PIN, KEY_TX, VOX, VOXGAIN, DRIVE, TXDELAY, MOX, REVERB, FMGAIN, ROGER, FMTREB, FMATT, AMCARR, RXTREB, TXTREB, CWINTERVAL, CWMSG1, CWMSG2, CWMSG3, CWMSG4, CWMSG5, CWMSG6, PWM_MIN, PWM_MAX, SIFXTAL, IQ_ADJ, CALIB, SR, CPULOAD, PARAM_A, PARAM_B, PARAM_C, BACKL, FREQA, FREQB, MODEA, MODEB, VERS, ALL=0xff};
+enum params_t {_NULL, VOLUME, SQUELCH, MODE, FILTER, BAND, STEP, VFOSEL, RIT, AGC, NR, ATT, ATT2, SMETER, SWRMETER, CWDEC, CWTONE, CWOFF, SEMIQSK, KEY_WPM, KEY_MODE, KEY_PIN, KEY_TX, VOX, VOXGAIN, DRIVE, TXDELAY, MOX, REVERB, FMGAIN, ROGER, FMTREB, FMATT, AMCARR, RXTREB, TXTREB, ECHO_LEVEL, CWINTERVAL, CWMSG1, CWMSG2, CWMSG3, CWMSG4, CWMSG5, CWMSG6, PWM_MIN, PWM_MAX, SIFXTAL, IQ_ADJ, CALIB, SR, CPULOAD, PARAM_A, PARAM_B, PARAM_C, BACKL, FREQA, FREQB, MODEA, MODEB, VERS, ALL=0xff};
 
 // 8-bit parameter with values 0.._max; the shorter list of arguments saves flash
-void param8(uint8_t action, volatile uint8_t& value, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray[], uint8_t _max)
+void param8(uint8_t action, volatile uint8_t& value, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray, uint8_t _max)
 {
   paramAction(action, value, menuid, label, enumArray, 0, _max, false);
 }
 
 // parameters stored at the end of the EEPROM, so that all other settings keep their position (no reset of settings)
-void extraParam(uint8_t action, volatile uint8_t& value, uint8_t pos, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray[], uint8_t _max, uint8_t _default)
+void extraParam(uint8_t action, volatile uint8_t& value, uint8_t pos, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray, uint8_t _max, uint8_t _default)
 {
   uint8_t* p = (uint8_t*)E2END - pos;
   if(action == SAVE) eeprom_update_byte(p, value);
@@ -321,25 +331,25 @@ int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
   switch(id){    // Visible parameters
     case VOLUME:  paramAction(action, volume, 0x11, F("Volume"), NULL, -1, 16, false); break;
     case SQUELCH: param8(action, squelch_level, 0x12, F("SQL Level"), NULL, 10); break;
-    case MODE:    param8(action, mode, 0x13, F("Mode"), mode_label, _N(mode_label) - 1); break;
-    case FILTER:  param8(action, filt, 0x14, F("Filter BW"), filt_label, _N(filt_label) - 1); break;
-    case BAND:    param8(action, bandval, 0x15, F("Band"), band_label, _N(band_label) - 1); break;
-    case STEP:    param8(action, stepsize, 0x16, F("Tune Rate"), stepsize_label, _N(stepsize_label) - 1); break;
-    case VFOSEL:  param8(action, vfosel, 0x17, F("VFO Mode"), vfosel_label, _N(vfosel_label) - 1); break;
+    case MODE:    param8(action, mode, 0x13, F("Mode"), mode_label, _NL(mode_label) - 1); break;
+    case FILTER:  param8(action, filt, 0x14, F("Filter BW"), filt_label, _NL(filt_label) - 1); break;
+    case BAND:    param8(action, bandval, 0x15, F("Band"), band_label, _NL(band_label) - 1); break;
+    case STEP:    param8(action, stepsize, 0x16, F("Tune Rate"), stepsize_label, _NL(stepsize_label) - 1); break;
+    case VFOSEL:  param8(action, vfosel, 0x17, F("VFO Mode"), vfosel_label, _NL(vfosel_label) - 1); break;
 #ifdef RIT_ENABLE
     case RIT:     paramAction(action, rit, 0x18, F("RIT"), offon_label, 0, 1, false); break;
 #endif
 #ifdef FAST_AGC
-    case AGC:     param8(action, agc, 0x19, F("AGC"), agc_label, _N(agc_label) - 1); break;
+    case AGC:     param8(action, agc, 0x19, F("AGC"), agc_label, _NL(agc_label) - 1); break;
 #else
     case AGC:     param8(action, agc, 0x19, F("AGC"), offon_label, 1); break;
 #endif // FAST_AGC
     case NR:      param8(action, nr, 0x1A, F("NR"), NULL, 8); break;
     case ATT:     param8(action, att, 0x1B, F("ATT"), att_label, 7); break;
     case ATT2:    param8(action, att2, 0x1C, F("ATT2"), NULL, 16); break;
-    case SMETER:  param8(action, smode, 0x1D, F("S-meter"), smode_label, _N(smode_label) - 1); break;
+    case SMETER:  param8(action, smode, 0x1D, F("S-meter"), smode_label, _NL(smode_label) - 1); break;
 #ifdef SWR_METER
-    case SWRMETER:  param8(action, swrmeter, 0x1E, F("SWR Meter"), swr_label, _N(swr_label) - 1); break;
+    case SWRMETER:  param8(action, swrmeter, 0x1E, F("SWR Meter"), swr_label, _NL(swr_label) - 1); break;
 #endif
 #ifdef CW_DECODER
     case CWDEC:   param8(action, cwdec, 0x21, F("CW Decoder"), offon_label, 1); break;
@@ -383,6 +393,9 @@ int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
     case AMCARR:  extraParam(action, am_carrier, 5, 0x3B, F("AM Carrier"), NULL, 15, 8); break;
     case RXTREB:  extraParam(action, rx_treble, 6, 0x3C, F("SSB/AM Treble"), NULL, 7, 4); break;
     case TXTREB:  extraParam(action, tx_treble, 7, 0x3D, F("TX Treble"), NULL, 7, 4); break;
+#ifdef TX_REVERB
+    case ECHO_LEVEL: extraParam(action, echo, 12, 0x3E, F("Echo"), NULL, 4, 0); break;
+#endif
 #ifdef CW_MESSAGE
     case CWINTERVAL: paramAction(action, cw_msg_interval, 0x41, F("CQ Interval"), NULL, 0, 60, false); break;
     case CWMSG1:    paramAction(action, cw_msg[0],   0x42, F("CQ Message"), sizeof(cw_msg)); break;

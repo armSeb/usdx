@@ -138,39 +138,116 @@ bool squelch_open = true;
 static int16_t _adc;
 
 #ifdef TX_REVERB
-volatile uint8_t reverb = 0;           // 0 = off, 1..4 = reverb level
-#define REV_N1 145                     // two comb filters with different delays (37ms, 29ms)
+volatile uint8_t reverb = 0;           // 0 = off, 1..4 = reverb level in steps of 6dB
+volatile uint8_t echo = 0;             // 0 = off, 1..4 = echo level (-12, -6, -2, 0dB); takes the place of the reverb
+
+#define REV_N1 145                     // reverb: two comb filters with different delays (37ms, 29ms)
 #define REV_N2 113
-#define REV_GAIN(r)  (3 * (r))         // echo level
-static int8_t rev[REV_N1 + REV_N2];    // during RX this memory is used by the receive filters (rx_mem)
-#define rev1  rev
-#define rev2  (&rev[REV_N1])
-inline int8_t rev_comb(int8_t* p, int16_t x)  // returns delayed sample, stores input + 5/8 of the delayed sample
+typedef struct { int16_t p, s; } adpcm_t;  // previous sample, step
+typedef struct {                       // echo: 1536 samples of 3 bits (ADPCM) = 393ms
+  adpcm_t enc, dec;
+  uint16_t ein, eout;                  // peak level of microphone and echo
+  uint16_t i; uint8_t n;               // position in the ring buffer, position in the byte
+  uint8_t b2, b1;                      // the two bytes in use
+  uint8_t g;                           // 0..63, fades the echo in and out
+  uint8_t size[384], sign[192];        // ring buffer: size of the step (2 bits), sign (1 bit)
+} echo_mem_t;
+static uint8_t rev[sizeof(echo_mem_t)];  // memory for reverb or echo; during RX it is used by the receive filters (rx_mem)
+#define rev1  ((int8_t*)rev)
+#define rev2  ((int8_t*)&rev[REV_N1])
+int8_t __attribute__((noinline)) rev_comb(int8_t* p, int16_t x)  // returns delayed sample, stores input + 5/8 of the delayed sample
 {
   int8_t c = *p;
   x += c * 5 / 8;                      // division rounds to zero, so that the tail always fades out
   *p = min(max(x, -127), 127);
   return c;
 }
-inline int16_t mic_reverb(int16_t in)  // in: sum of 4 ADC samples (0..4092); returns the echo only
+int16_t __attribute__((noinline)) adpcm(adpcm_t* a, uint8_t m, uint8_t sign)  // next sample; encoder and decoder do exactly the same
 {
-  if(!reverb) return 0;
-  static int16_t dc, x1, x2, wet, wet1, y1; static uint8_t n1, n2; static bool odd;
+  int16_t s = a->s, e = s >> 1;
+  if(!m) s -= _SHR(s, 3);              // ends at 7 in every pause, this synchronises the decoder
+  else {
+    int16_t d = (s >> 2) + 1;
+    e += s;
+    if(m != 1){
+      e += s;
+      if(m != 2){ e += s; s += d; }
+      s += d;
+    }
+  }
+  if(s > 1023) s = 1023;
+  a->s = s;
+  if(sign) e = -e;
+  return a->p += e - _SHR(a->p, 3);
+}
+void __attribute__((noinline)) peak(uint16_t* e, int16_t x)  // unit 1/4, falls to a quarter in 90ms
+{
+  uint16_t a = (uint16_t)abs(x) << 2, b = *e;
+  *e = (a >= b) ? a : b - (b >> 8) - 1;
+}
+// Echo: what was said last is repeated once, and only when the microphone is silent (12dB below the sound in the memory), so it
+// never covers the voice. The work is divided over two calls, SSB has little CPU time left.
+int16_t __attribute__((noinline)) echo_get(echo_mem_t* r, int16_t x)  // x: input, for the silence detector
+{
+  uint16_t i = r->i;
+  if(!r->n){ r->b2 = r->size[i]; if(!(i & 1)) r->b1 = r->sign[i >> 1]; }
+  int16_t w = adpcm(&r->dec, r->b2 & 3, r->b1 & 1);
+  peak(&r->ein, x);
+  peak(&r->eout, w);
+  uint8_t g = r->g;
+  if(r->ein < (r->eout >> 2)){ if(g != 63) g++; } else g -= (uint8_t)(g + 3) >> 2;
+  r->g = g;
+  return mul8(w, (uint8_t)(g * echo) >> 2);
+}
+void __attribute__((noinline)) echo_put(echo_mem_t* r, int16_t x)
+{
+  int16_t s = r->enc.s, d = x - r->enc.p + _SHR(r->enc.p, 3);
+  uint8_t m = 0, sign = 0;
+  if(d < 0){ d = -d; sign = 0x80; }
+  while((m != 3) && (d >= s)){ d -= s; m++; }
+  adpcm(&r->enc, m, sign);
+  r->b2 = (r->b2 >> 2) | (m << 6);
+  r->b1 = (r->b1 >> 1) | sign;
+  if(++r->n == 4){
+    r->n = 0;
+    uint16_t i = r->i;
+    r->size[i] = r->b2;
+    if(i & 1) r->sign[i >> 1] = r->b1;
+    if(++i == sizeof(r->size)) i = 0;
+    r->i = i;
+  }
+}
+static inline __attribute__((always_inline)) echo_mem_t* echo_mem()
+{
+  echo_mem_t* r = (echo_mem_t*)rev; asm("" : "+r" (r));  // hides the address from the compiler: access with a pointer saves flash
+  return r;
+}
+inline int16_t mic_reverb(int16_t in)  // in: sum of 4 ADC samples (0..4092); returns the reverb or echo only
+{
+  if(!(reverb | echo)) return 0;
+  static int16_t sum = 4096, dc, x1, lp, wet, wet1, y1; static uint8_t n1, n2; static bool odd;
   odd = !odd;
-  if(odd){                             // the echo runs at half the sample-rate, this saves RAM and CPU time
-    x1 = in; wet1 = wet;
+  if(odd){                             // this runs at half the sample-rate, which saves RAM and CPU time
+    int16_t x = (sum >> 1) - 2048 - _SHR(dc, 4); dc += x;  // high-pass
+    lp = x + x1; x1 = x;               // low-pass: notes above 2kHz fold back at this sample-rate ("metallic")
+    sum = in;
+    wet1 = wet;
+    if(echo) echo_put(echo_mem(), lp);
   } else {
-    int16_t x = ((in + x1) >> 1) - 2048 - (dc >> 4); dc += x;  // high-pass
-    x >>= 2;
-    int16_t y = (x + x2) >> 1; x2 = x; // low-pass: notes above 2kHz fold back at this sample-rate ("metallic")
-    int16_t w = rev_comb(&rev1[n1], y) - rev_comb(&rev2[n2], y);
-    if(++n1 == REV_N1) n1 = 0;
-    if(++n2 == REV_N2) n2 = 0;
+    sum += in;
+    int16_t w;
+    if(echo) w = echo_get(echo_mem(), lp);
+    else {
+      w = rev_comb(&rev1[n1], lp >> 3) - rev_comb(&rev2[n2], lp >> 3);
+      if(++n1 == REV_N1) n1 = 0;
+      if(++n2 == REV_N2) n2 = 0;
+      w = mul8(w, 12 << reverb);
+    }
     wet1 = (wet + w) >> 1;             // interpolate
     wet = w;
   }
   int16_t y = wet1 + y1; y1 = wet1;    // low-pass: removes the mirror tones of the half sample-rate
-  return (int16_t)(y * REV_GAIN(reverb)) >> 3;
+  return y;
 }
 #else
 #define mic_reverb(x)  0
