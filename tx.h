@@ -60,50 +60,68 @@ static inline __attribute__((always_inline)) int16_t mul8s(int16_t x, int8_t m) 
 #define F_SAMP_TX_CW 4800   // sidetone only
 #define F_SAMP_TX 7800      // SSB, FM and AM: 7812.5Hz in practice
 
-#define FAST_ENTRY  asm volatile("" ::: "r5")  // in a function that uses many registers: these are saved directly, 2us faster than with the shared routine of -mcall-prologues
-
 uint8_t lut[256];
 volatile uint8_t amp;
 volatile uint8_t vox_thresh = (1 << 2);
 volatile uint8_t drive = 2;   // hmm.. drive>2 impacts cpu load..why?
 
+#define FAST_ENTRY  asm volatile("" ::: "r5")  // in a function that uses many registers: these are saved directly, 2us faster than with the shared routine of -mcall-prologues
+
+// SSB is sent as a polar signal: the amplitude goes to the PA bias (PWM) and the frequency to the SI5351. The PA bias passes a
+// filter (2x 10k/10nF on the schematic, probably faster on the radio), hence the amplitude is sent early, but not exaggerated.
+
+#define magn(i, q) (abs(i) > abs(q) ? abs(i) + abs(q) / 4 : abs(q) + abs(i) / 4)  // approximation of sqrt(i*i + q*q)
 #define CARRIER_COMPLETELY_OFF_ON_LOW  1    // noise gate: switches the carrier off when the microphone signal is weak, also when transmitting with PTT
-#include "ssb.h"
-
-// The PA bias passes a slow filter (2x 10k/10nF, 0.6kHz). The PWM value is chosen such that the output of the filter follows the wanted
-// amplitude: it is exaggerated by the distance that is still to go.
-uint8_t pa_eq(uint8_t t)  // t: wanted PWM value; returns the PWM value for the next 128us
+#define TX_BIAS  48    // SSB: residual carrier, -27dB
+inline uint16_t ssb(int16_t in)  // in: microphone sample (12 bits); returns the phase step + TX_NEG, sets amp
 {
-  static int16_t v;                    // output of the filter, 64 times enlarged
-  int16_t x = ((uint16_t)t << 7) - v;
-  if(x < 0) x = 0;
-  if(x > 255 * 64) x = 255 * 64;
-  v += mul8(x - v, 85);
-  return (((uint16_t)x << 2) + 128) >> 8;
-}
+  FAST_ENTRY;
+  static int16_t dc, z1, lp, i1;
+  static int16_t s[2][6];
+  static uint8_t odd;
+  int16_t x = in * 2 - (dc >> 2); dc += x >> 2;                            // high-pass 78Hz
+  int16_t f = x + z1; z1 = x; f = mul8(f, 208) - mul8(lp, 160); lp = f;  // low-pass 3.4kHz, notch at Fs/2
 
-// Level of the voice. Peaks above full output take the microphone gain down by up to 15dB, it returns in about a second to the value of TX Drive
-// and never exceeds it. With a corrected PA curve the amplitude is lowered in the pauses: otherwise the noise of the microphone is transmitted,
-// a PA that is not corrected is silent there by itself.
-uint8_t gate_t = 0;                    // threshold for ssb_s.amp, 0 = off
-static inline __attribute__((always_inline)) uint8_t ssb_level()
-{
-  static uint16_t env;                 // peak level of the voice, decay time 130ms
-  static uint8_t g, n;
-  uint8_t a = ssb_s.amp;
-  if(ssb_s.odd){
-    if(++n & 1){                       // one of the two every 512us
-      if(a > 160) ssb_s.gain -= ssb_s.gain >> 4;
-      else if((n & 31) == 1) ssb_s.gain = min(ssb_s.gain + 1, pgm_read_byte(&ssb_gain[drive * 2 + 1]));
-    } else {
-      uint8_t e = env >> 8;
-      if(a > e) env = a << 8; else env -= e;
-      e = (gate_t > e) ? gate_t - e : 0;
-      g = (e > 31) ? 0 : 255 - e * 8;
-    }
-  }
-  asm("mul %0, %1 \n\t add r0, %0 \n\t mov %0, r1 \n\t clr r1 \n\t adc %0, r1" : "+r" (a) : "r" (g) : "r0");  // a * (g + 1) / 256
-  return a;
+  // Fixed microphone gain in steps of 4..5dB, no automatic gain. It has to be here: the frequency does not depend on the level of the
+  // signal, and as the PA is never completely off, noise would be heard whatever its amplitude.
+  static const uint8_t gain[] = { 20, 36, 64, 104, 164, 65, 102, 163, 164 };
+  if((drive > 4) && (drive < 8)) f = min(max(f, -1250), 1250) << 2;
+  f = mul8(f << 2, gain[drive]);
+  f = min(max(f, -5000), 5000);           // prevents overflow; 14dB above the maximum output
+
+  // Two all-pass filters with a phase difference of 90 degrees at 0.2..3.7kHz (other sideband: -39dB). Every section:
+  // y[n] = a * (x[n] + y[n-2]) - x[n-2], hence even and odd samples have their own states p: input and outputs two samples ago.
+  int16_t* p = s[odd ^= 1];
+  int16_t a = mul8r(f + p[1], 42) - p[0];   p[0] = f;
+  int16_t i = mul8r(a + p[2], 206) - p[1];  p[1] = a; p[2] = i;
+  int16_t b = mul8r(f + p[4], 128) - p[3];  p[3] = f;
+  int16_t c = mul8r(b + p[5], 247) - p[4];  p[4] = b; p[5] = c;
+  int16_t q = i1; i1 = c;
+
+  bool voice = mul8(magn(i, q), 17) > vox_thresh;  // noise gate
+  i += TX_BIAS;    // small carrier on the dial frequency, cannot be heard. Without voice the frequency stays there instead of following the noise
+
+  uint16_t ph = 0;
+  bool weak = false;
+  if(i < 0){ i = -i; q = -q; ph = 32768; }
+  if((i < 1024) && (abs(q) < 1024)){ i <<= 3; q <<= 3; weak = true; }      // more resolution
+  _CORDIC(0, 8192); _CORDIC(1, 4836); _CORDIC(2, 2555); _CORDIC(3, 1297); _CORDIC(4, 651); _CORDIC(5, 326); _CORDIC(6, 163);
+  uint16_t _amp = mul8(i, (weak) ? 5 : 39);
+
+#ifdef CARRIER_COMPLETELY_OFF_ON_LOW
+  _vox(voice);
+#else
+  if(vox) _vox(voice);
+#endif
+
+  if(_amp > 192) _amp = 192 + min((_amp - 192) >> 2, 63);  // the loudest peaks are limited smoothly
+  uint8_t am = (drive == 8) ? 255 : _amp;                  // drive = 8: always maximum output
+  amp = (tx) ? lut[am] : 0;
+
+  static uint16_t ph1;
+  uint16_t dp = ph - ph1 + TX_NEG;                       // phase step, range -108..+252 degrees
+  ph1 = ph;
+  return dp;                                             // always the full bandwidth, the RX filter has no effect on TX
 }
 
 #define MIC_ATTEN  0  // 0*6dB attenuation (note that the LSB bits are quite noisy)
@@ -267,15 +285,12 @@ static int8_t rev[184];                // memory of the receive filters (rx_mem)
 #endif //TX_REVERB
 
 volatile uint8_t tx_treble = 4;        // TX treble: 0 = off .. 7 = +12dB at 3kHz; for a dull microphone
-volatile uint8_t tx_bass = 3;          // TX bass: 0 = -12dB .. 3 = neutral .. 7 = +6dB below 300Hz
 int16_t mic_proc(int16_t in)           // in: 0..4092; returns the signal without offset, limited to the range of the ADC
 {
-  static int16_t x1, lb;
+  static int16_t x1;
   in -= 2048;
   int16_t d = in - x1; x1 = in;
-  lb += mul8((in << 2) - lb, 55);      // low-pass 300Hz
   in += (int16_t)(d * tx_treble) >> 2;
-  in += mul8s(lb, (int8_t)(tx_bass - 3) << 4);
   in = min(max(in, -2048), 2047);
 #ifdef TX_REVERB
   if(!(reverb | echo)) return in;
@@ -308,12 +323,15 @@ void dsp_tx()
   adc = ADC;
   uint8_t start = ADCSRA | (1 << ADSC);  // starts the next conversion
   ADCSRA = start;
-  OCR1BL = amp;
+  static uint8_t amp1;                 // the amplitude goes in three steps to its new value
+  uint8_t d = ((uint16_t)amp1 + amp) >> 1;
+  OCR1BL = d;                          // 2nd step
   si5351.SendPLLRegisterBulk();        // submit frequency registers to SI5351 over 731kbit/s I2C (takes 54us)
+  OCR1BL = amp1 = amp;                 // 3rd step
   adc += ADC;
 ADCSRA = start;  // causes RFI on QCX-SSB units (not on units with direct biasing); ENABLE this line when using direct biasing!!
   uint16_t dp = ssb(_adc >> MIC_ATTEN); // convert analog input into amplitude and phase steps
-  amp = pa_eq((tx) ? lut[ssb_level()] : 0);
+  OCR1BL = amp1 + (((int16_t)amp - amp1) >> 2);  // 1st step
   adc += ADC;
   ADCSRA = start;
   si5351.phase_calc_fast(dp, mode != USB);  // calculate SI5351 registers
@@ -322,9 +340,8 @@ ADCSRA = start;  // causes RFI on QCX-SSB units (not on units with direct biasin
   _adc = mic_fx(adc);
 
 #ifdef CARRIER_COMPLETELY_OFF_ON_LOW
-  uint8_t t = tx;
-  if(t == 1){ OCR1BL = 0; si5351.SendRegister(SI_CLK_OE, TX0RX0); }   // disable carrier
-  if(t == 255){ si5351.SendRegister(SI_CLK_OE, TX1RX0); } // enable carrier
+  if(tx == 1){ OCR1BL = 0; si5351.SendRegister(SI_CLK_OE, TX0RX0); }   // disable carrier
+  if(tx == 255){ si5351.SendRegister(SI_CLK_OE, TX1RX0); } // enable carrier
 #endif
 
 #ifdef MOX_ENABLE
@@ -378,7 +395,7 @@ void dsp_tx_am()
   int16_t in = (adc >> MIC_ATTEN);
   in = in << (drive-4);
   in = max(0, min(255, in + am_carrier * 16));
-  amp = pa_eq(lut[in]);
+  amp = lut[in];                       // stays between PA Bias min and max
 }
 
 volatile uint8_t fm_gain = 3;         // microphone gain for FM (6dB steps), independent of TX Drive

@@ -267,9 +267,8 @@ static uint8_t pwm_max = 128;  // PWM value for which PA reaches its maximum:   
 #endif
 
 constexpr char offon_label[] PROGMEM = "OFF|ON";
-constexpr char pa_label[] PROGMEM = "OFF|1|2|3|CAL: PTT";
-static uint8_t ssb_comp = 2;   // SSB speech compressor: 0 = off .. 6 = 12dB
-static uint8_t pa_linear = 0;  // 1..3 = gentle..full correction with the PA curve measured by calibrate_pa(), 4 = measures at the next PTT
+constexpr char pa_label[] PROGMEM = "OFF|25%|50%|75%|CAL: PTT";
+static uint8_t pa_linear = 0;  // 1..3 = part of the correction with the PA curve measured by calibrate_pa(), 4 = measures at the next PTT
 #if(F_MCU > 16000000)
 constexpr char filt_label[] PROGMEM = "Full|3000|2400|1800|500|200|100|50";
 #else
@@ -302,11 +301,11 @@ constexpr char agc_label[] PROGMEM = "OFF|Fast|Slow";
 
 #define _N(a) sizeof(a)/sizeof(a[0])
 
-#define N_PARAMS 57  // number of (visible) parameters
+#define N_PARAMS 55  // number of (visible) parameters
 
 #define N_ALL_PARAMS (N_PARAMS+5)  // number of parameters
 
-enum params_t {_NULL, VOLUME, SQUELCH, MODE, FILTER, BAND, STEP, VFOSEL, RIT, AGC, NR, ATT, ATT2, SMETER, SWRMETER, CWDEC, CWTONE, CWOFF, SEMIQSK, KEY_WPM, KEY_MODE, KEY_PIN, KEY_TX, VOX, VOXGAIN, DRIVE, TXDELAY, MOX, REVERB, FMGAIN, ROGER, FMTREB, FMATT, AMCARR, RXTREB, TXTREB, ECHO_LEVEL, SSBCOMP, TXBASS, CWINTERVAL, CWMSG1, CWMSG2, CWMSG3, CWMSG4, CWMSG5, CWMSG6, PWM_MIN, PWM_MAX, SIFXTAL, IQ_ADJ, PA_LINEAR, CALIB, SR, CPULOAD, PARAM_A, PARAM_B, PARAM_C, BACKL, FREQA, FREQB, MODEA, MODEB, VERS, ALL=0xff};
+enum params_t {_NULL, VOLUME, SQUELCH, MODE, FILTER, BAND, STEP, VFOSEL, RIT, AGC, NR, ATT, ATT2, SMETER, SWRMETER, CWDEC, CWTONE, CWOFF, SEMIQSK, KEY_WPM, KEY_MODE, KEY_PIN, KEY_TX, VOX, VOXGAIN, DRIVE, TXDELAY, MOX, REVERB, FMGAIN, ROGER, FMTREB, FMATT, AMCARR, RXTREB, TXTREB, ECHO_LEVEL, CWINTERVAL, CWMSG1, CWMSG2, CWMSG3, CWMSG4, CWMSG5, CWMSG6, PWM_MIN, PWM_MAX, SIFXTAL, IQ_ADJ, PA_LINEAR, CALIB, SR, CPULOAD, PARAM_A, PARAM_B, PARAM_C, BACKL, FREQA, FREQB, MODEA, MODEB, VERS, ALL=0xff};
 
 // 8-bit parameter with values 0.._max; the shorter list of arguments saves flash
 void param8(uint8_t action, volatile uint8_t& value, uint8_t menuid, const __FlashStringHelper* label, const char* enumArray, uint8_t _max)
@@ -399,8 +398,6 @@ int8_t paramAction(uint8_t action, uint8_t id = ALL)  // list of parameters
 #ifdef TX_REVERB
     case ECHO_LEVEL: extraParam(action, echo, 12, 0x3E, F("Echo"), NULL, 15, 0); break;
 #endif
-    case SSBCOMP: extraParam(action, ssb_comp, 13, 0x34, F("SSB Comp"), NULL, 6, 2); break;
-    case TXBASS:  extraParam(action, tx_bass, 14, 0x35, F("TX Bass"), NULL, 7, 3); break;
 #ifdef CW_MESSAGE
     case CWINTERVAL: paramAction(action, cw_msg_interval, 0x41, F("CQ Interval"), NULL, 0, 60, false); break;
     case CWMSG1:    paramAction(action, cw_msg[0],   0x42, F("CQ Message"), sizeof(cw_msg)); break;
